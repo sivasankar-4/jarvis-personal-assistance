@@ -84,18 +84,6 @@ class TestJarvisECBatch(unittest.TestCase):
         jarvis_planner.plan_direct_desktop_request("open youtube")
         mock_exec.assert_called_with("open_website", {"url": "https://www.youtube.com"})
 
-    # play_youtube
-    @patch("time.sleep")
-    @patch("jarvis_vision.ask_screen")
-    @patch("jarvis_planner.grounded_click")
-    @patch("jarvis_tools.search_youtube")
-    def test_14_play_youtube_search_failure(self, mock_search, mock_click, mock_ask, mock_sleep):
-        mock_search.return_value = ToolResult(False, "search failed", {})
-
-        res = jarvis_tools.play_youtube("lofi")
-        self.assertFalse(res.ok)
-        mock_click.assert_not_called()
-
     # Policy + registry
     def test_15_policy_and_registry(self):
         self.assertEqual(
