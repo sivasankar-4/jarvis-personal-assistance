@@ -175,8 +175,10 @@ class VoiceReliabilityAndConciseResponseTests(unittest.TestCase):
             reply_calc = jarvis_brain.think("open calculator")
         self.assertEqual(reply_calc, "Opened Calculator; window observed.")
 
-        # Website launch concise response
-        with patch("jarvis_browser.request_navigation", return_value=jarvis_windows.ToolResult(False, "Approval required.")):
+        # Website launch concise response. _TOOLS captures the function
+        # object at import, so the fake goes in the registry, not the module.
+        fake_open = MagicMock(return_value=jarvis_windows.ToolResult(False, "Approval required."))
+        with patch.dict(jarvis_tools._TOOLS, {"browser_open": (fake_open, jarvis_tools._TOOLS["browser_open"][1])}):
             reply_yt = jarvis_brain.think("open youtube")
         self.assertEqual(reply_yt, "Approval required.")
 

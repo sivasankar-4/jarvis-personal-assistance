@@ -14,11 +14,13 @@ from __future__ import annotations
 import json
 import re
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 
 import jarvis_actions
+import jarvis_browser
 import jarvis_policy
 import jarvis_tools
 import jarvis_windows
@@ -263,10 +265,13 @@ def _parse_direct_part(part_text: str, default_window: str | None = None, contex
         sc = sc_match.group(1).strip()
         return "send_shortcut", {"shortcut": sc}, f"Send shortcut {sc}"
 
-    # Open website URL
+    # Open website URL — public sites go through the browser session, the
+    # rest open in the user's default browser (file 74 D8 carve-out).
     url_match = re.match(r"^(?:open|visit|go to)\s+(https?://\S+)$", cleaned, re.I)
     if url_match:
         u = url_match.group(1).strip()
+        if jarvis_browser.is_public_site(u):
+            return "browser_open", {"url": u}, f"Open website {u}"
         return "open_website", {"url": u}, f"Open website {u}"
 
     # Open folder or file
@@ -280,7 +285,14 @@ def _parse_direct_part(part_text: str, default_window: str | None = None, contex
     if app_match:
         target = app_match.group(1).strip().strip('"\'')
         if target.lower() in jarvis_actions.SITES:
-            return "open_website", {"url": jarvis_actions.SITES[target.lower()]}, f"Open {target}"
+            if target.lower() == "whatsapp":
+                # Installed Store app, matching the planner (file 74 D8).
+                return "launch_application", {"name": target}, f"Launch {target}"
+            if target.lower() in {"gmail", "calendar", "drive"}:
+                # Login-needing sites stay on the default browser: the Jarvis
+                # profile is unsigned-in by design (file 74 D8 carve-out).
+                return "open_website", {"url": jarvis_actions.SITES[target.lower()]}, f"Open {target}"
+            return "browser_open", {"url": jarvis_actions.SITES[target.lower()]}, f"Open {target}"
         return "launch_application", {"name": target}, f"Launch {target}"
 
     return None
@@ -298,7 +310,6 @@ def create_task_from_objective(objective: str) -> Task:
         (r"\b(?:save\b.*?\b(?:desktop|file|disk|folder)|save\s+as|save\s+it)\b", "saving files or creating files directly on disk is not supported yet"),
         (r"\b(?:send\s+email|send\s+an\s+email|compose\s+email)\b", "sending emails is not supported yet"),
         (r"\b(?:send\s+whatsapp|message\s+on\s+whatsapp)\b", "automated WhatsApp messaging is not supported yet"),
-        (r"\b(?:dom\s+automation|inspect\s+element|read\s+browser\s+dom)\b", "browser DOM automation is not supported yet"),
     ]
     for pattern, reason in unsupported_patterns:
         if re.search(pattern, cleaned, re.I):
@@ -342,7 +353,7 @@ def create_task_from_objective(objective: str) -> Task:
             context = "youtube"
         if tool_name == "launch_application" and "name" in arguments:
             context = arguments["name"].lower()
-        elif tool_name == "open_website" and "url" in arguments:
+        elif tool_name in ("open_website", "browser_open") and "url" in arguments:
             opened_url = arguments["url"]
             context = next(
                 (name for name, site_url in jarvis_actions.SITES.items() if site_url == opened_url),
@@ -355,7 +366,7 @@ def create_task_from_objective(objective: str) -> Task:
             tool_name in ("search_youtube", "play_youtube")
             and context == "youtube"
             and steps
-            and steps[-1].tool_name == "open_website"
+            and steps[-1].tool_name in ("open_website", "browser_open")
             and steps[-1].arguments.get("url") == jarvis_actions.SITES["youtube"]
         ):
             steps.pop()
@@ -386,18 +397,81 @@ def create_task_from_objective(objective: str) -> Task:
     return task
 
 
+def _browser_host(url: str) -> str:
+    """Hostname with a 'www.' prefix stripped, for same-site comparison."""
+    try:
+        host = urllib.parse.urlsplit(url or "").hostname or ""
+    except Exception:
+        return ""
+    return host.lower().removeprefix("www.")
+
+
+def _results_url_matches(url: str, query: str) -> bool:
+    """True when the URL is a results page for the query (contains the
+    URL-encoded query)."""
+    if not url or not query:
+        return False
+    encoded = urllib.parse.quote_plus(query)
+    return encoded in url or urllib.parse.quote(query) in url
+
+
 def verify_step_result(step: TaskStep, tool_result: jarvis_windows.ToolResult) -> tuple[str, str]:
-    """Inspect tool execution output and determine verification status and evidence."""
+    """Inspect tool execution output and determine verification status and evidence.
+
+    Browser tools prove what they claim (file 74 D9): each branch checks the
+    observed page state, never mere dispatch. The default branch is NOT
+    acceptable for them.
+    """
     if not tool_result.ok:
         return "FAILED", f"Tool execution returned failure: {tool_result.message}"
 
     data = tool_result.data or {}
     tool = step.tool_name
 
-    if tool in {"browser_action", "open_website", "search_youtube", "search_web", "play_youtube"}:
-        if data.get("verified") is True:
-            return "VERIFIED", "Managed browser postcondition verified."
-        return "FAILED", "Browser outcome lacks verified evidence."
+    if tool == "browser_open":
+        requested = _browser_host(step.arguments.get("url", ""))
+        got = _browser_host(data.get("url", ""))
+        if requested and got == requested:
+            return "VERIFIED", f"Browser opened {data.get('url')}."
+        return "FAILED", f"Browser opened {data.get('url') or 'nothing'} instead of {step.arguments.get('url')}."
+
+    if tool == "browser_search":
+        query = step.arguments.get("query", "")
+        if _results_url_matches(data.get("url", ""), query):
+            return "VERIFIED", f"Browser shows results for '{query}'."
+        return "FAILED", f"Browser search did not land on a results page for '{query}'."
+
+    if tool == "browser_click_result":
+        before = data.get("url_before")
+        after = data.get("url_after")
+        if before and after and before != after:
+            return "VERIFIED", f"Browser navigated to {after}."
+        return "FAILED", "Browser click did not change the page URL."
+
+    if tool == "browser_playing":
+        if data.get("playing") is True:
+            evidence = "Video is playing."
+            if data.get("ad") is True:
+                evidence = "Video is playing (ad)."
+            return "VERIFIED", evidence
+        return "FAILED", "The page video is not playing."
+
+    if tool in {"search_youtube", "search_web"}:
+        query = step.arguments.get("query", "")
+        if _results_url_matches(data.get("url", ""), query):
+            return "VERIFIED", f"Results page for '{query}'."
+        return "FAILED", f"Search did not land on a results page for '{query}'."
+
+    if tool == "play_youtube":
+        if data.get("playing") is True:
+            return "VERIFIED", "Video playback confirmed."
+        return "FAILED", "Playback could not be confirmed."
+
+    if tool == "open_website":
+        # Dispatch-only: the default browser is outside the session, so the
+        # page cannot be observed. Verified on dispatch, and the evidence
+        # says so plainly (file 74 D9 strictness is scoped to the CDP tools).
+        return "VERIFIED", f"Opened {data.get('url') or step.arguments.get('url')} in the default browser (dispatch only; page not observed)."
 
     if tool == "launch_application":
         if "pid" in data:
@@ -561,11 +635,6 @@ def execute_task(task: Task, resume_step_approved: bool = False, cancellation_to
         with jarvis_policy.execution_scope((task.task_id, id(task), step.step_id)):
             tool_result = jarvis_tools.execute_tool(step.tool_name, step.arguments, approved=is_approved)
         if not tool_result.ok and tool_result.data.get("requires_approval") and jarvis_policy.has_pending_approval():
-            # Browser compatibility tools pause on the adapter's exact request.
-            # Resume that frozen target, not a newly resolved search or tab.
-            if tool_result.data.get("tool") == "browser_action":
-                step.tool_name = "browser_action"
-                step.arguments = tool_result.data["arguments"]
             step.status = StepStatus.WAITING_FOR_APPROVAL
             task.status = TaskStatus.WAITING_FOR_APPROVAL
             task.updated_at = time.time()

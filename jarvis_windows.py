@@ -720,15 +720,9 @@ def find_application(name: str) -> AppInfo | None:
 
 
 def launch_application(name: str) -> ToolResult:
-    if _normalize_name(name) in {"browser", "chrome", "google chrome", "edge", "microsoft edge", "firefox"}:
-        import jarvis_browser
-        return jarvis_browser.observe_browser()
     app = find_application(name)
     if not app:
         return _result("launch_application", False, f"I couldn't find an installed application named {name}.")
-    if Path(app.executable).name.lower() in {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"}:
-        import jarvis_browser
-        return jarvis_browser.observe_browser()
     if app.executable.lower().startswith("shell:appsfolder\\"):
         try:
             code = _shell_execute_open(app.executable)
@@ -795,8 +789,6 @@ def open_path(path: str, base_directory: Path | str | None = None) -> ToolResult
         resolved = validate_path(path, base_directory)
     except (OSError, ValueError):
         return _result("open_path", False, "I couldn't find that file or folder.")
-    if resolved.suffix.lower() in {".html", ".htm", ".mhtml", ".url", ".website"}:
-        return _result("open_path", False, "Local web documents and browser shortcuts are unsupported by the managed browser.")
     if not _is_windows():
         return _result("open_path", False, "Desktop control is available only on Windows.")
     try:
@@ -810,9 +802,40 @@ def open_path(path: str, base_directory: Path | str | None = None) -> ToolResult
 
 
 def open_website(url: str) -> ToolResult:
-    """Compatibility entry point; all website effects use managed authorization."""
-    import jarvis_browser
-    return jarvis_browser.request_navigation(url)
+    """Open a website in the user's default browser (ShellExecuteW dispatch).
+
+    Dispatch-only: the default browser is outside the Jarvis session, so the
+    result cannot observe the page. Login-needing sites (Gmail, Calendar,
+    Drive) go through here on purpose — the Jarvis browser profile is
+    unsigned-in by design (file 74 D8 carve-out).
+    """
+    if not isinstance(url, str) or not re.match(r"^https?://[^\s]+$", url, re.I):
+        return _result("open_website", False, "I need a valid http or https website address.")
+    if not _is_windows():
+        return _result("open_website", False, "Desktop control is available only on Windows.")
+    try:
+        code = ctypes.windll.shell32.ShellExecuteW(None, "open", url, None, None, 1)
+        if code <= 32:
+            return _result("open_website", False, "Windows did not accept that website request.")
+        lower_url = url.lower()
+        if "youtube.com" in lower_url:
+            site_name = "YouTube"
+        elif "google.com" in lower_url:
+            site_name = "Google"
+        elif "github.com" in lower_url:
+            site_name = "GitHub"
+        elif "whatsapp.com" in lower_url:
+            site_name = "WhatsApp"
+        elif "gmail.com" in lower_url:
+            site_name = "Gmail"
+        else:
+            site_name = None
+
+        if site_name:
+            return _result("open_website", True, f"Opened {site_name}.", url=url)
+        return _result("open_website", True, "Opened website.", url=url)
+    except (AttributeError, OSError):
+        return _result("open_website", False, "Windows could not open the default browser.")
 
 
 

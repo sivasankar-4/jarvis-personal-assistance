@@ -50,8 +50,10 @@ class PendingApproval:
 
 # Low-risk tools: autonomous execution allowed
 _LOW_RISK_TOOLS = {
-    "browser_observe",
-    "browser_control",
+    "browser_open",
+    "browser_search",
+    "browser_playing",
+    "browser_close",
     "launch_application",
     "open_path",
     "open_website",
@@ -71,6 +73,7 @@ _LOW_RISK_TOOLS = {
 
 # Moderate-risk tools: autonomous execution with strict target validation safeguards
 _MODERATE_RISK_TOOLS = {
+    "browser_click_result",
     "play_youtube",
     "write_clipboard",
     "read_clipboard",
@@ -91,7 +94,6 @@ _MODERATE_RISK_TOOLS = {
 
 # High-risk tools: explicit user approval strictly required before execution
 _HIGH_RISK_TOOLS = {
-    "browser_action",
     "close_application",
     "send_email",
     "send_message",

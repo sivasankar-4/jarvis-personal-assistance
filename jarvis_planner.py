@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from jarvis_browser import is_public_site
 from jarvis_tools import execute_tool
 from jarvis_windows import ToolResult
 
@@ -41,25 +42,20 @@ def plan_direct_desktop_request(text: str):
 
     javascript = re.fullmatch(r"enable javascript for (.+)", cleaned, re.I)
     if javascript:
-        import jarvis_browser
-        origins = [value.strip() for value in javascript[1].split(",")]
-        return jarvis_browser.request_javascript_context(origins)
+        # The CDP browser is the user's real Chrome: JavaScript already runs
+        # there. There is no separate script capability to enable.
+        return "JavaScript is already enabled in the browser."
 
-    if lowered in {"observe browser", "show browser", "start managed browser"}:
-        return execute_tool("browser_observe", {})
-    if lowered in {"cancel browser", "stop browser", "resume browser", "close managed browser"}:
-        command = "resume" if lowered.startswith("resume") else "close" if lowered.startswith("close") else "cancel"
-        return execute_tool("browser_control", {"command": command})
+    if lowered in {"observe browser", "show browser"}:
+        import jarvis_browser
+        return jarvis_browser.browser_status().message
+    if lowered in {"close browser", "close the browser"}:
+        return execute_tool("browser_close", {})
     result_reference = re.fullmatch(r"open the (first|second|third|\d+)(?: result| link)", lowered)
     if result_reference:
-        import jarvis_browser
         number = {"first": 1, "second": 2, "third": 3}.get(result_reference[1])
         number = number if number is not None else int(result_reference[1])
-        try:
-            request = jarvis_browser.get_adapter().reference(number)
-        except Exception:
-            return "I need a current managed-browser observation with that result before opening it."
-        return execute_tool("browser_action", {"request": request})
+        return execute_tool("browser_click_result", {"index": number - 1})
 
     if lowered in {"cancel", "cancel task", "stop"}:
         return "Cancelled the current desktop task."
@@ -104,10 +100,13 @@ def plan_direct_desktop_request(text: str):
 
     website = re.match(r"^(?:open|visit|go to)\s+(https?://\S+)$", cleaned, re.I)
     if website:
-        return execute_tool("open_website", {"url": website.group(1)})
+        url = website.group(1)
+        if is_public_site(url):
+            return execute_tool("browser_open", {"url": url})
+        return execute_tool("open_website", {"url": url})
 
     if re.fullmatch(r"(?:open|visit|launch|start) (?:your tube|you tube)", cleaned, re.I):
-        return execute_tool("open_website", {"url": "https://www.youtube.com"})
+        return execute_tool("browser_open", {"url": "https://www.youtube.com"})
     youtube = re.match(
         r"^(?:open|launch|start)\s+youtube(?:\s+and\s+(search(?:\s+for)?|type|play)\s+(.+))?$",
         cleaned,
@@ -120,7 +119,7 @@ def plan_direct_desktop_request(text: str):
             if verb and verb.lower().startswith("play"):
                 return execute_tool("play_youtube", {"query": query.strip()})
             return execute_tool("search_youtube", {"query": query.strip()})
-        return execute_tool("open_website", {"url": "https://www.youtube.com"})
+        return execute_tool("browser_open", {"url": "https://www.youtube.com"})
 
     close_match = re.match(r"^(?:close|quit|exit)\s+(?:the\s+)?(.+?)(?:\s+(?:app|application|window))?$", cleaned, re.I)
     if close_match:

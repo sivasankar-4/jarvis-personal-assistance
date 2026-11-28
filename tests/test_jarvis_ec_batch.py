@@ -35,7 +35,7 @@ class TestJarvisECBatch(unittest.TestCase):
         task = jarvis_tasks.create_task_from_objective("open YouTube")
         self.assertEqual(
             [(s.tool_name, s.arguments) for s in task.steps],
-            [("open_website", {"url": "https://www.youtube.com"})],
+            [("browser_open", {"url": "https://www.youtube.com"})],
         )
 
     def test_04_parse_open_google_and_search_english_songs(self):
@@ -43,7 +43,7 @@ class TestJarvisECBatch(unittest.TestCase):
         self.assertEqual(
             [(s.tool_name, s.arguments) for s in task.steps],
             [
-                ("open_website", {"url": "https://www.google.com"}),
+                ("browser_open", {"url": "https://www.google.com"}),
                 ("search_web", {"query": "english songs"}),
             ],
         )
@@ -82,7 +82,7 @@ class TestJarvisECBatch(unittest.TestCase):
         mock_exec.assert_called_with("search_youtube", {"query": "lofi"})
 
         jarvis_planner.plan_direct_desktop_request("open youtube")
-        mock_exec.assert_called_with("open_website", {"url": "https://www.youtube.com"})
+        mock_exec.assert_called_with("browser_open", {"url": "https://www.youtube.com"})
 
     # Policy + registry
     def test_15_policy_and_registry(self):

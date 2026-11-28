@@ -54,9 +54,10 @@ def route(text, execute):
     normalized = text.lower().strip(' .!?')
     explicit_tab = re.fullmatch(r'open (https?://\S+) in a new tab', text.strip().rstrip('.!?'), re.I)
     if explicit_tab:
+        # The browser session has one page target (file 74 D3): the URL opens
+        # in the current tab; multi-tab is out of scope.
         pending = None
-        import jarvis_browser
-        return jarvis_browser.request_navigation(explicit_tab[1], new_tab=True).message
+        return execute('browser_open', {'url': explicit_tab[1]}).message
     if re.match(r'^(?:why did you|what did you|did you)\b.*\b(?:tab|video|open|play|browser)\b', normalized):
         pending = None
         import jarvis_browser
@@ -64,11 +65,10 @@ def route(text, execute):
     first_video = re.fullmatch(r'(play|open) (?:the )?first video(?: in (?:a )?(new|this) tab)?', normalized)
     correction = re.fullmatch(r'(play|open) it(?: in (?:a )?(new|this) tab)?(?: instead)?', normalized)
     if first_video or correction:
+        # 'first video' / 'play it' clicks the first result on the current
+        # results page and verifies playback (CDP play_first_result path).
         pending = None
-        match = first_video or correction
-        import jarvis_browser
-        return jarvis_browser.request_video('first', new_tab=match[2] == 'new',
-                                            previous=correction is not None, play=match[1] == 'play').message
+        return execute('play_youtube', {'query': 'first'}).message
     if text.lower().strip(' .!?') in {'cancel', 'stop', 'never mind', 'cancel task'}:
         had_pending = pending is not None
         pending = None
@@ -88,7 +88,7 @@ def route(text, execute):
                     'You can ask for a normal YouTube search instead.')
         if re.match(r'^open youtube and (?:search|play)\b', text, re.I):
             return None  # preserve the existing validated multi-step task path
-        tool, args = ('open_website', {'url': 'https://www.youtube.com'}) if operation == 'navigate' else (
+        tool, args = ('browser_open', {'url': 'https://www.youtube.com'}) if operation == 'navigate' else (
             'play_youtube' if operation == 'play' else 'search_youtube', {'query': query})
         return execute(tool, args).message
     if pending:

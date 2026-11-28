@@ -42,7 +42,7 @@ def test_latest_videos_does_not_downgrade_to_homepage(dispatch):
     dispatch.assert_not_called()
 
 
-def test_thanks_and_silence_cannot_replay_browser_action(dispatch):
+def test_thanks_and_silence_cannot_replay_browser_tool(dispatch):
     brain.think('Search for cats on YouTube')
     dispatch.assert_called_once_with('search_youtube', {'query': 'cats'})
     assert brain.think('Thank you') == "You're welcome."
@@ -56,7 +56,7 @@ def test_consecutive_distinct_commands(dispatch):
     brain.think('Open YouTube')
     brain.think('Find me cats on YouTube')
     assert [call.args for call in dispatch.call_args_list] == [
-        ('open_website', {'url': 'https://www.youtube.com'}),
+        ('browser_open', {'url': 'https://www.youtube.com'}),
         ('search_youtube', {'query': 'cats'})]
 
 
@@ -131,7 +131,7 @@ def test_turn_response_order():
 
 
 def test_model_duplicate_calls_and_uncertain_dispatch_not_retried(dispatch):
-    call = ToolCall(name='browser_action', arguments='{}')
+    call = ToolCall(name='browser_click_result', arguments='{"index": 0}')
     brain._execute_tool_calls([call, call])
     assert dispatch.call_count == 1
     dispatch.side_effect = RuntimeError('effect may have happened')
@@ -163,7 +163,7 @@ def test_cancelled_cloud_speech_cannot_play_after_next_turn(monkeypatch):
 
 
 def test_uncertain_tool_is_not_retried_on_another_model(monkeypatch, dispatch):
-    call = ToolCall(name='browser_action', arguments='{}')
+    call = ToolCall(name='browser_click_result', arguments='{"index": 0}')
     client = Mock()
     client.chat = Mock(return_value=Message(content='', tool_calls=[call, call]))
     monkeypatch.setattr(brain, '_client', client)
