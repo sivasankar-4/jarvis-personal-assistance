@@ -49,7 +49,7 @@ class JarvisM1SecurityTests(unittest.TestCase):
         # Verify web site open routes through registry
         with patch("jarvis_tools.execute_tool", return_value=jarvis_windows.ToolResult(True, "Accepted.")) as mock_exec:
             reply = jarvis_actions.try_action("open github")
-        self.assertIn("Opened GitHub", reply)
+        self.assertEqual("Accepted.", reply)
         mock_exec.assert_called_once_with("open_website", {"url": "https://github.com"})
 
     def test_2_low_risk_action_executes_without_approval(self):
@@ -77,7 +77,7 @@ class JarvisM1SecurityTests(unittest.TestCase):
 
     def test_4_rejected_approval_prevents_execution(self):
         """When approval is rejected by the user, action does not execute and is cancelled."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         with patch("jarvis_tools.execute_tool") as mock_exec:
             reply = jarvis_brain.think("no, cancel that")
         self.assertEqual(reply, "Okay, I cancelled that action.")
@@ -86,7 +86,7 @@ class JarvisM1SecurityTests(unittest.TestCase):
 
     def test_5_approval_for_one_set_of_arguments_cannot_authorize_modified_arguments(self):
         """Approval granted for one set of arguments fails if arguments are altered."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"})
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"})
         consumed = jarvis_policy.consume_approval("close_application", {"name": "Calculator"})
         self.assertFalse(consumed)
         self.assertFalse(jarvis_policy.has_pending_approval())
@@ -174,16 +174,14 @@ class JarvisM1SecurityTests(unittest.TestCase):
 
     def test_12_normal_conversational_responses_still_work(self):
         """General conversational requests bypass tools and route to AI brain response."""
-        class _FakeCompletions:
-            def create(self, **kwargs):
-                message = type("Msg", (), {"content": "An algorithm is a step-by-step procedure.", "tool_calls": None})()
-                choice = type("Choice", (), {"message": message})()
-                return type("Resp", (), {"choices": [choice]})()
+        from jarvis_llm import Message
 
-        jarvis_brain._client = type("Client", (), {"chat": type("Chat", (), {"completions": _FakeCompletions()})()})()
-        with patch("jarvis_brain._get_api_key", return_value="test-key"), patch(
-            "jarvis_brain._relevant_memory_context", return_value=""
-        ):
+        class _FakeClient:
+            def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+                return Message(content="An algorithm is a step-by-step procedure.", tool_calls=None)
+
+        jarvis_brain._client = _FakeClient()
+        with patch("jarvis_brain._relevant_memory_context", return_value=""):
             reply = jarvis_brain.think("What is an algorithm?")
         self.assertEqual(reply, "An algorithm is a step-by-step procedure.")
 
@@ -219,7 +217,7 @@ class JarvisM1SecurityTests(unittest.TestCase):
 
     def test_approval_exact_yes_executes_pending_action(self):
         """Exact 'yes' executes the pending action."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         with patch("jarvis_windows.close_application", return_value=jarvis_windows.ToolResult(True, "Closed Notepad.")):
             reply = jarvis_brain.think("yes")
         self.assertEqual(reply, "Closed Notepad.")
@@ -227,7 +225,7 @@ class JarvisM1SecurityTests(unittest.TestCase):
 
     def test_approval_yes_close_the_notepad_application_executes_exact_action(self):
         """'Yes, close the Notepad application' executes the exact pending action."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         with patch("jarvis_windows.close_application", return_value=jarvis_windows.ToolResult(True, "Closed Notepad.")):
             reply = jarvis_brain.think("yes close the Notepad application")
         self.assertEqual(reply, "Closed Notepad.")
@@ -235,14 +233,14 @@ class JarvisM1SecurityTests(unittest.TestCase):
 
     def test_approval_no_cancels(self):
         """'No' cancels the pending action."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         reply = jarvis_brain.think("no")
         self.assertEqual(reply, "Okay, I cancelled that action.")
         self.assertFalse(jarvis_policy.has_pending_approval())
 
     def test_approval_repeating_close_application_does_not_authorize_execution(self):
         """Repeating 'close application' does not authorize execution; prompts user for yes/no."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         with patch("jarvis_windows.close_application") as mock_close:
             reply = jarvis_brain.think("close application")
         mock_close.assert_not_called()
@@ -252,7 +250,7 @@ class JarvisM1SecurityTests(unittest.TestCase):
 
     def test_approval_unrelated_conversation_does_not_authorize_execution(self):
         """Unrelated conversation does not authorize execution while approval is pending."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         class _FakeCompletions:
             def create(self, **kwargs):
                 self.tools_provided = kwargs.get("tools")
@@ -260,26 +258,29 @@ class JarvisM1SecurityTests(unittest.TestCase):
                 choice = type("Choice", (), {"message": message})()
                 return type("Resp", (), {"choices": [choice]})()
 
-        fake_comp = _FakeCompletions()
-        jarvis_brain._client = type("Client", (), {"chat": type("Chat", (), {"completions": fake_comp})()})()
-        with patch("jarvis_windows.close_application") as mock_close, patch("jarvis_brain._get_api_key", return_value="k"), patch("jarvis_brain._relevant_memory_context", return_value=""):
+        from jarvis_llm import Message
+
+        class _FakeClient:
+            def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+                return Message(content="Python is a programming language.", tool_calls=None)
+
+        jarvis_brain._client = _FakeClient()
+        with patch("jarvis_windows.close_application") as mock_close, patch("jarvis_brain._relevant_memory_context", return_value=""):
             reply = jarvis_brain.think("Explain Python")
         mock_close.assert_not_called()
         self.assertEqual(reply, "Python is a programming language.")
-        # Model was NOT offered tools while approval was pending
-        self.assertIsNone(fake_comp.tools_provided)
-        # Pending approval is preserved for subsequent resolution
-        self.assertTrue(jarvis_policy.has_pending_approval())
+        # Unrelated requests now invalidate the old approval before model routing.
+        self.assertFalse(jarvis_policy.has_pending_approval())
 
     def test_approval_modified_arguments_cannot_consume_approval(self):
         """Approval granted for one set of arguments fails if arguments are altered."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         self.assertFalse(jarvis_policy.consume_approval("close_application", {"name": "Calculator"}))
         self.assertFalse(jarvis_policy.has_pending_approval())
 
     def test_approval_pending_action_executes_at_most_once(self):
         """Pending approval is consumed and executes at most once."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         with patch("jarvis_windows.close_application", return_value=jarvis_windows.ToolResult(True, "Closed Notepad.")) as mock_close:
             r1 = jarvis_brain.think("yes")
             self.assertEqual(r1, "Closed Notepad.")
@@ -290,16 +291,17 @@ class JarvisM1SecurityTests(unittest.TestCase):
             self.assertNotEqual(r2, "Closed Notepad.")
             self.assertEqual(mock_close.call_count, 1)
 
-    def test_approval_new_request_cannot_silently_replace_existing_pending_approval(self):
-        """A new request cannot silently replace an existing pending approval."""
-        jarvis_policy.set_pending_approval("close_application", {"name": "Notepad"}, "close Notepad")
+    def test_approval_new_request_replaces_old_without_inheriting_consent(self):
+        """A replacement needs fresh confirmation and never inherits consent."""
+        jarvis_tools.request_tool_approval("close_application", {"name": "Notepad"}, "close Notepad")
         result = jarvis_tools.execute_tool("close_application", {"name": "Calculator"})
         self.assertFalse(result.ok)
-        self.assertIn("another action (close Notepad) is already awaiting confirmation", result.message)
-        # Verify original pending action was not overwritten
+        self.assertIn("requires your confirmation", result.message)
+        # Verify replacement is unconfirmed
         pending = jarvis_policy.get_pending_approval()
         self.assertIsNotNone(pending)
-        self.assertEqual(pending.arguments["name"], "Notepad")
+        self.assertEqual(pending.arguments["name"], "Calculator")
+        self.assertFalse(pending.confirmed)
 
     # ---------------------------------------------------------
     # Regression Tests: Failure 2 (Notepad Target & Typing)

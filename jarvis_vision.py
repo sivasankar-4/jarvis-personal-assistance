@@ -14,11 +14,10 @@ except ImportError:
     ImageDraw = None
     ImageGrab = None
 
-from openai import OpenAI
+from jarvis_llm import get_client
 from jarvis_windows import ToolResult
 
 
-_client = None
 KEYFILE = os.path.expanduser("~/.openjarvis/free.key")
 
 
@@ -27,26 +26,6 @@ class _RECT(ctypes.Structure):
         ("left", ctypes.c_long), ("top", ctypes.c_long),
         ("right", ctypes.c_long), ("bottom", ctypes.c_long),
     ]
-
-
-def _get_client():
-    global _client
-    api_key = _get_api_key()
-    if not api_key:
-        raise ValueError("Groq API key is missing")
-    if _client is None:
-        _client = OpenAI(api_key=api_key, base_url="https://api.groq.com/openai/v1")
-    return _client
-
-
-def _get_api_key():
-    api_key = os.environ.get("GROQ_API_KEY", "").strip()
-    if api_key:
-        return api_key
-    if os.path.exists(KEYFILE):
-        with open(KEYFILE, encoding="utf-8") as key_file:
-            return key_file.read().strip() or None
-    return None
 
 
 def _vision_model() -> str:
@@ -93,14 +72,6 @@ def ask_screen(question: str, target: str) -> ToolResult:
     if image is None:
         message = "I couldn't capture the active window." if target == "active_window" else "I couldn't capture the screen."
         return ToolResult(False, message)
-    if not _get_api_key():
-        return ToolResult(False, "Vision needs a Groq API key (set GROQ_API_KEY or the Jarvis key file).")
-    try:
-        client = _get_client()
-    except ValueError:
-        return ToolResult(False, "Vision needs a Groq API key (set GROQ_API_KEY or the Jarvis key file).")
-    except Exception:
-        return ToolResult(False, "I couldn't reach the vision service.")
 
     image = image.convert("RGB")
     width, height = image.size
@@ -109,20 +80,13 @@ def ask_screen(question: str, target: str) -> ToolResult:
         image = image.resize((round(width * scale), round(height * scale)), Image.LANCZOS)
     encoded = io.BytesIO()
     image.save(encoded, format="JPEG", quality=70)
-    data_uri = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
+    image_bytes = encoded.getvalue()
+
     try:
-        response = client.chat.completions.create(
-            model=_vision_model(),
-            messages=[
-                {"role": "system", "content": "You are the eyes of a desktop assistant. Answer the question about the screenshot factually and concisely, based only on what is visible. If you cannot tell from the image, say you cannot tell. Do not guess."},
-                {"role": "user", "content": [
-                    {"type": "text", "text": question.strip()},
-                    {"type": "image_url", "image_url": {"url": data_uri}},
-                ]},
-            ],
-            max_completion_tokens=300,
-        )
-        answer = (response.choices[0].message.content or "").strip()
+        client = get_client()
+        answer = client.vision(image_bytes, question, target)
+    except ValueError:
+        return ToolResult(False, "Vision needs a Groq API key (set GROQ_API_KEY or the Jarvis key file).")
     except Exception as exc:
         return ToolResult(False, f"I couldn't get a vision answer ({type(exc).__name__}).")
     if not answer:
@@ -172,8 +136,7 @@ def _som_locate(client, image, description, spacing):
     marked.save(encoded, format="JPEG", quality=70)
     data_uri = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
     try:
-        response = client.chat.completions.create(
-            model=_vision_model(),
+        response = client.chat(
             messages=[
                 {"role": "system", "content": "You are the eyes of a desktop assistant. You locate UI elements in screenshots."},
                 {"role": "user", "content": [
@@ -181,9 +144,9 @@ def _som_locate(client, image, description, spacing):
                     {"type": "image_url", "image_url": {"url": data_uri}},
                 ]},
             ],
-            max_completion_tokens=100,
+            max_tokens=100,
         )
-        content = response.choices[0].message.content or ""
+        content = response.content or ""
     except Exception as exc:
         return "api", type(exc).__name__
     match = re.search(r"\{.*?\}", content, re.DOTALL)
@@ -221,8 +184,7 @@ def _coarse_locate_attempt(client, image, description, target):
     sent.save(encoded, format="JPEG", quality=70)
     data_uri = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
     try:
-        response = client.chat.completions.create(
-            model=_vision_model(),
+        response = client.chat(
             messages=[
                 {"role": "system", "content": "You are the eyes of a desktop assistant. You locate UI elements in screenshots."},
                 {"role": "user", "content": [
@@ -230,9 +192,9 @@ def _coarse_locate_attempt(client, image, description, target):
                     {"type": "image_url", "image_url": {"url": data_uri}},
                 ]},
             ],
-            max_completion_tokens=100,
+            max_tokens=100,
         )
-        content = response.choices[0].message.content or ""
+        content = response.content or ""
     except Exception as exc:
         return "fatal", ToolResult(False, f"I couldn't locate that ({type(exc).__name__}).")
     match = re.search(r"\{.*?\}", content, re.DOTALL)
@@ -260,8 +222,7 @@ def _coarse_locate_attempt(client, image, description, target):
     marked_image.save(marker_buffer, format="JPEG", quality=70)
     marker_uri = "data:image/jpeg;base64," + base64.b64encode(marker_buffer.getvalue()).decode("ascii")
     try:
-        confirmation = client.chat.completions.create(
-            model=_vision_model(),
+        confirmation = client.chat(
             messages=[
                 {"role": "system", "content": "You verify UI element locations in screenshots. Answer with exactly one word."},
                 {"role": "user", "content": [
@@ -316,8 +277,7 @@ def _som_coarse_attempt(client, image, description, target):
     cell_image.save(cell_buffer, format="JPEG", quality=70)
     cell_uri = "data:image/jpeg;base64," + base64.b64encode(cell_buffer.getvalue()).decode("ascii")
     try:
-        confirmation = client.chat.completions.create(
-            model=_vision_model(),
+        confirmation = client.chat(
             messages=[
                 {"role": "system", "content": "You verify UI element locations in screenshots. Answer with exactly one word."},
                 {"role": "user", "content": [
@@ -369,10 +329,9 @@ def locate_element(description: str, target: str) -> ToolResult:
         image, origin_x, origin_y = captured
     original_image = image
     img_w, img_h = original_image.size
-    if not _get_api_key():
-        return ToolResult(False, "Vision needs a Groq API key (set GROQ_API_KEY or the Jarvis key file).")
+
     try:
-        client = _get_client()
+        client = get_client()
     except ValueError:
         return ToolResult(False, "Vision needs a Groq API key (set GROQ_API_KEY or the Jarvis key file).")
     except Exception:
@@ -431,7 +390,7 @@ def locate_element(description: str, target: str) -> ToolResult:
         refine_marked.save(refine_buffer, format="JPEG", quality=70)
         refine_marker_uri = "data:image/jpeg;base64," + base64.b64encode(refine_buffer.getvalue()).decode("ascii")
         try:
-            refine_confirmation = client.chat.completions.create(
+            refine_confirmation = client.chat(
                 model=_vision_model(),
                 messages=[
                     {"role": "system", "content": "You verify UI element locations in screenshots. Answer with exactly one word."},

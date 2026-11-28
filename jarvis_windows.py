@@ -18,6 +18,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+import jarvis_uia
 
 try:
     from PIL import ImageChops, ImageGrab
@@ -337,6 +338,31 @@ def _audit_path() -> Path:
     return base / "Jarvis" / "actions.jsonl"
 
 
+def _sanitize_audit_data(data, sensitive_keys=None):
+    """Recursively sanitize data structures for audit logging.
+
+    Removes sensitive keys from nested dictionaries and lists.
+    """
+    if sensitive_keys is None:
+        sensitive_keys = {
+            "password", "passwd", "token", "api_key", "secret", "auth",
+            "body", "message_body", "email_body", "text", "content", "url", "path",
+            "credit_card", "cc_number", "cvv", "ssn", "social_security",
+            "private_key", "access_token", "refresh_token", "authorization",
+        }
+
+    if isinstance(data, dict):
+        result = {}
+        for k, v in data.items():
+            if k.lower() not in sensitive_keys:
+                result[k] = _sanitize_audit_data(v, sensitive_keys)
+        return result
+    elif isinstance(data, list):
+        return [_sanitize_audit_data(item, sensitive_keys) for item in data]
+    else:
+        return data
+
+
 def audit_action(
     tool: str,
     result: ToolResult,
@@ -354,15 +380,7 @@ def audit_action(
         else:
             exec_status = "FAILED"
 
-        sensitive_keys = {
-            "password", "passwd", "token", "api_key", "secret", "auth",
-            "body", "message_body", "email_body", "text", "content", "url", "path",
-        }
-        safe_data = {}
-        if isinstance(result.data, dict):
-            for k, v in result.data.items():
-                if k.lower() not in sensitive_keys:
-                    safe_data[k] = v
+        safe_data = _sanitize_audit_data(result.data) if isinstance(result.data, dict) else {}
 
         event = {
             "timestamp": int(time.time()),
@@ -702,9 +720,15 @@ def find_application(name: str) -> AppInfo | None:
 
 
 def launch_application(name: str) -> ToolResult:
+    if _normalize_name(name) in {"browser", "chrome", "google chrome", "edge", "microsoft edge", "firefox"}:
+        import jarvis_browser
+        return jarvis_browser.observe_browser()
     app = find_application(name)
     if not app:
         return _result("launch_application", False, f"I couldn't find an installed application named {name}.")
+    if Path(app.executable).name.lower() in {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"}:
+        import jarvis_browser
+        return jarvis_browser.observe_browser()
     if app.executable.lower().startswith("shell:appsfolder\\"):
         try:
             code = _shell_execute_open(app.executable)
@@ -771,6 +795,8 @@ def open_path(path: str, base_directory: Path | str | None = None) -> ToolResult
         resolved = validate_path(path, base_directory)
     except (OSError, ValueError):
         return _result("open_path", False, "I couldn't find that file or folder.")
+    if resolved.suffix.lower() in {".html", ".htm", ".mhtml", ".url", ".website"}:
+        return _result("open_path", False, "Local web documents and browser shortcuts are unsupported by the managed browser.")
     if not _is_windows():
         return _result("open_path", False, "Desktop control is available only on Windows.")
     try:
@@ -784,33 +810,10 @@ def open_path(path: str, base_directory: Path | str | None = None) -> ToolResult
 
 
 def open_website(url: str) -> ToolResult:
-    if not isinstance(url, str) or not re.match(r"^https?://[^\s]+$", url, re.I):
-        return _result("open_website", False, "I need a valid http or https website address.")
-    if not _is_windows():
-        return _result("open_website", False, "Desktop control is available only on Windows.")
-    try:
-        code = ctypes.windll.shell32.ShellExecuteW(None, "open", url, None, None, 1)
-        if code <= 32:
-            return _result("open_website", False, "Windows did not accept that website request.")
-        lower_url = url.lower()
-        if "youtube.com" in lower_url:
-            site_name = "YouTube"
-        elif "google.com" in lower_url:
-            site_name = "Google"
-        elif "github.com" in lower_url:
-            site_name = "GitHub"
-        elif "whatsapp.com" in lower_url:
-            site_name = "WhatsApp"
-        elif "gmail.com" in lower_url:
-            site_name = "Gmail"
-        else:
-            site_name = None
+    """Compatibility entry point; all website effects use managed authorization."""
+    import jarvis_browser
+    return jarvis_browser.request_navigation(url)
 
-        if site_name:
-            return _result("open_website", True, f"Opened {site_name}.")
-        return _result("open_website", True, "Opened website.")
-    except (AttributeError, OSError):
-        return _result("open_website", False, "Windows could not open the default browser.")
 
 
 def foreground_window_title() -> str:
@@ -835,6 +838,9 @@ def send_shortcut(shortcut: str) -> ToolResult:
         message = "I need a supported shortcut and an active application window."
         return _result("send_shortcut", False, message)
     try:
+        jarvis_uia.verify_before_effect()
+        if jarvis_uia.invoke_bound_button():
+            return _result("send_shortcut", True, "Activated the approved native control.", window=title)
         for key in keys:
             ctypes.windll.user32.keybd_event(key, 0, 0, 0)
         for key in reversed(keys):
@@ -940,6 +946,7 @@ def type_text(text: str, expected_window: str) -> ToolResult:
             return _result("type_text", False, f"I couldn't find a text area in {title} to type into.")
         before = _get_control_text(edit)
         insert_text = text.replace("\n", "\r\n")
+        jarvis_uia.verify_before_effect(edit_handle=edit)
         ctypes.windll.user32.SendMessageW(edit, _EM_REPLACESEL, 1, insert_text)
         after = _get_control_text(edit)
         verified = after is not None and text in after.replace("\r\n", "\n")
@@ -1343,6 +1350,7 @@ def _send_to_recycle_bin(resolved: Path) -> tuple[bool, str]:
     operation.pFrom = ctypes.cast(source_buffer, ctypes.c_void_p)
     operation.fFlags = _FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_NOERRORUI
     try:
+        jarvis_uia.verify_before_effect()
         result = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
     except (AttributeError, OSError, TypeError):
         return False, f"Windows could not move {resolved.name} to the Recycle Bin."
@@ -1389,6 +1397,7 @@ def close_application(name: str) -> ToolResult:
         return _result("close_application", False, "Desktop control is available only on Windows.")
     try:
         exe_name = Path(app.executable).name
+        jarvis_uia.verify_before_effect()
         proc = subprocess.run(["taskkill", "/IM", exe_name], capture_output=True, text=True)
         if proc.returncode == 0:
             return _result("close_application", True, f"Closed {app.name}.", app=app.name)
@@ -1484,6 +1493,10 @@ def click_at(x: int, y: int, button: str, clicks: int) -> ToolResult:
     )
     time.sleep(0.05)
     for index in range(clicks):
+        jarvis_uia.verify_before_effect()
+        if jarvis_uia.invoke_bound_button():
+            return _result("click_at", True, "Activated the approved native control.",
+                           x=x, y=y, button=button, clicks=clicks, verified=True)
         user32.mouse_event(down_flag, 0, 0, 0, 0)
         user32.mouse_event(up_flag, 0, 0, 0, 0)
         if index < clicks - 1:

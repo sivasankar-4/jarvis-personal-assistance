@@ -15,14 +15,48 @@ import jarvis_vision
 class _FakeClient:
     def __init__(self, replies):
         self.replies = list(replies)
-        self.create = MagicMock(side_effect=self._create)
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+        self.calls = []
 
-    def _create(self, **kwargs):
-        reply = self.replies.pop(0)
+    def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+        from jarvis_llm import Message
+        self.calls.append({"messages": messages, "tools": tools})
+        # Determine response based on the LAST user message content
+        user_content = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user" and msg.get("content"):
+                if isinstance(msg["content"], list):
+                    for part in msg["content"]:
+                        if part.get("type") == "text":
+                            user_content += part.get("text", "")
+                elif isinstance(msg["content"], str):
+                    user_content += msg["content"]
+                break
+
+        # Determine which reply to use based on user message content
+        if "grid of numbered markers" in user_content:
+            # SoM locate call - return marker
+            reply = self.replies.pop(0) if self.replies else '{"marker": 1}'
+        elif "red circle" in user_content or "red rectangle" in user_content or "YES or NO" in user_content:
+            # Confirmation call
+            reply = self.replies.pop(0) if self.replies else "YES"
+        elif "Find the center" in user_content:
+            # Coarse locate call
+            reply = self.replies.pop(0) if self.replies else '{"x": 500, "y": 500}'
+        else:
+            reply = "YES"
+
         if isinstance(reply, Exception):
             raise reply
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+        return Message(content=reply, tool_calls=None)
+
+    def vision(self, image_bytes, question, target="screen", max_tokens=300):
+        if self.replies:
+            reply = self.replies.pop(0)
+        else:
+            reply = '{"marker": 1}' if "marker" in question else '{"x": 500, "y": 500}'
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 class SomLocateTests(unittest.TestCase):
@@ -61,16 +95,16 @@ class SomLocateTests(unittest.TestCase):
         client = _FakeClient(replies)
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", return_value=(img, (0, 0))), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the element", "screen")
         self.assertTrue(result.ok, result.message)
         # Verify refine final point corresponds to candidate (1860, 1020) -> crop (1440, 600) + refine (20, 20)
         self.assertEqual((result.data["x"], result.data["y"]), (1460, 620))
 
         # Check call 1 (cell confirm image) carries NO grid
-        cell_call = client.create.call_args_list[1]
-        self.assertIn("red rectangle", cell_call.kwargs["messages"][1]["content"][0]["text"])
-        cell_uri = cell_call.kwargs["messages"][1]["content"][1]["image_url"]["url"]
+        cell_call = client.calls[1]
+        self.assertIn("red rectangle", cell_call["messages"][1]["content"][0]["text"])
+        cell_uri = cell_call["messages"][1]["content"][1]["image_url"]["url"]
         cell_bytes = base64.b64decode(cell_uri.split(",", 1)[1])
         with Image.open(io.BytesIO(cell_bytes)) as cell_img:
             # Marker 1 in a grid-marked image would have a red dot at (40, 40) and black text box.
@@ -95,10 +129,10 @@ class SomLocateTests(unittest.TestCase):
         capture_mock = MagicMock(side_effect=[(img, (0, 0)), (img, (0, 0))])
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the button", "screen")
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(client.create.call_count, 6)
+        self.assertEqual(len(client.calls), 6)
         self.assertEqual(capture_mock.call_count, 2)
 
     # 4. {"marker": 9999} -> fatal, 1 capture
@@ -108,7 +142,7 @@ class SomLocateTests(unittest.TestCase):
         capture_mock = MagicMock(return_value=(img, (0, 0)))
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("couldn't work out where", result.message)
@@ -121,7 +155,7 @@ class SomLocateTests(unittest.TestCase):
         capture_mock = MagicMock(side_effect=[(img, (0, 0)), (img, (0, 0))])
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("couldn't find", result.message)
@@ -144,7 +178,7 @@ class SomLocateTests(unittest.TestCase):
         client = _FakeClient(replies)
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", return_value=(img, (0, 0))), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the button", "screen")
         self.assertTrue(result.ok, result.message)
         self.assertEqual((result.data["x"], result.data["y"]), (760, 360))
@@ -160,7 +194,7 @@ class SomLocateTests(unittest.TestCase):
         client = _FakeClient(replies)
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", return_value=(img, (0, 0))), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the button", "screen")
         self.assertFalse(result.ok)
         self.assertNotIn("x", result.data)
@@ -177,10 +211,10 @@ class SomLocateTests(unittest.TestCase):
         client = _FakeClient(replies)
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", return_value=(img, (100, 50))), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the button", "active_window")
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(client.create.call_count, 2)
+        self.assertEqual(len(client.calls), 2)
         self.assertEqual((result.data["x"], result.data["y"]), (500, 250))
 
 

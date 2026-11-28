@@ -20,31 +20,51 @@ import jarvis_vision
 class _FakeClient:
     def __init__(self, replies):
         self.replies = list(replies)
-        self.create = MagicMock(side_effect=self._create)
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+        self.calls = []
 
-    def _create(self, **kwargs):
+    def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+        from jarvis_llm import Message
+        self.calls.append({"messages": messages, "tools": tools})
+        # Determine response based on the LAST user message content
+        user_content = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user" and msg.get("content"):
+                if isinstance(msg["content"], list):
+                    for part in msg["content"]:
+                        if part.get("type") == "text":
+                            user_content += part.get("text", "")
+                elif isinstance(msg["content"], str):
+                    user_content += msg["content"]
+                break
+
+        # Determine which reply to use based on user message content
+        if '"marker": <int>' in user_content:
+            # SoM locate call - return marker
+            reply = self.replies.pop(0) if self.replies else '{"marker": 1}'
+        elif "Reply with ONLY the word YES or NO" in user_content:
+            # Confirmation call (both cell confirm and refine confirm)
+            reply = self.replies.pop(0) if self.replies else "YES"
+        elif "Find the center" in user_content:
+            # Coarse locate call
+            reply = self.replies.pop(0) if self.replies else '{"x": 500, "y": 500}'
+        elif '"marker": <int>' in user_content:
+            # SoM locate call (alternative phrasing)
+            reply = self.replies.pop(0) if self.replies else '{"marker": 1}'
+        else:
+            reply = "YES"
+
+        if isinstance(reply, Exception):
+            raise reply
+        return Message(content=reply, tool_calls=None)
+
+    def vision(self, image_bytes, question, target="screen", max_tokens=300):
         if self.replies:
             reply = self.replies.pop(0)
         else:
-            messages = kwargs.get("messages", [])
-            content = messages[-1]["content"] if messages else ""
-            txt = ""
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        txt += part.get("text", "")
-            elif isinstance(content, str):
-                txt = content
-            if "YES or NO" in txt:
-                reply = "YES"
-            elif "marker" in txt:
-                reply = '{"marker": 1}'
-            else:
-                reply = '{"x": 500, "y": 500}'
+            reply = '{"marker": 1}' if "marker" in question else '{"x": 500, "y": 500}'
         if isinstance(reply, Exception):
             raise reply
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+        return reply
 
 
 class LocateElementTests(unittest.TestCase):
@@ -53,20 +73,25 @@ class LocateElementTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
 
-    def _locate(self, image, origin, locate_reply, description="the Save button", target="screen", confirm_reply="YES", refine_reply=None, refine_confirm_reply="YES"):
+    def _locate(self, image, origin, locate_reply, description="the Save button", target="screen", confirm_reply="YES", refine_reply=None, refine_confirm_reply="YES", cell_confirm_reply="YES"):
         replies = [locate_reply, confirm_reply]
         if target == "screen":
             if refine_reply is None:
                 refine_reply = '{"marker": 15}'
-            replies.extend([refine_reply, refine_confirm_reply])
+            # Screen target needs: coarse_locate, cell_confirm, refine_locate, refine_confirm, final_refine_confirm
+            replies = [locate_reply, cell_confirm_reply, refine_reply, refine_confirm_reply, refine_confirm_reply]
+        else:
+            # active_window uses coarse path: coarse_locate, confirm
+            replies = [locate_reply, confirm_reply]
         client = _FakeClient(replies)
-        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, origin)), patch("jarvis_vision._get_client", return_value=client):
+        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, origin)), patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element(description, target)
         return result, client
 
     @staticmethod
     def _content(client, index):
-        return client.create.call_args_list[index].kwargs["messages"][1]["content"]
+        # The mock stores calls in client.calls
+        return client.calls[index]["messages"][1]["content"]
 
     def test_screen_coordinates_corrected(self):
         # Marker 72 on 1280x720 -> candidate (900, 540). Crop origin (660, 300).
@@ -87,7 +112,7 @@ class LocateElementTests(unittest.TestCase):
         # Both attempts return absent; call_count = 2 (one locate per attempt, no confirm on absent)
         client = _FakeClient(['{"marker": -1}', '{"marker": -1}'])
         image = Image.new("RGB", (100, 100))
-        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision._get_client", return_value=client):
+        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("couldn't find", result.message)
@@ -114,7 +139,7 @@ class LocateElementTests(unittest.TestCase):
         # Both attempts: locate found, confirm NO -> retry, attempt 2 same -> final unconfirmed
         client = _FakeClient(['{"marker": 72}', "NO", '{"marker": 72}', "NO"])
         image = Image.new("RGB", (1920, 1080))
-        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision._get_client", return_value=client):
+        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Print button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("couldn't confirm", result.message)
@@ -124,7 +149,7 @@ class LocateElementTests(unittest.TestCase):
         # Both attempts: garbage confirm -> not confirmed -> retry; attempt 2 same -> final unconfirmed
         client = _FakeClient(['{"marker": 72}', "It looks like it.", '{"marker": 72}', "It looks like it."])
         image = Image.new("RGB", (100, 100))
-        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision._get_client", return_value=client):
+        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
 
@@ -132,7 +157,7 @@ class LocateElementTests(unittest.TestCase):
         # Both attempts: confirm raises -> not confirmed -> retry; attempt 2 same -> final unconfirmed
         client = _FakeClient(['{"marker": 72}', RuntimeError("offline"), '{"marker": 72}', RuntimeError("offline")])
         image = Image.new("RGB", (100, 100))
-        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision._get_client", return_value=client):
+        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))), patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
         self.assertNotIn("x", result.data)
@@ -158,14 +183,14 @@ class LocateElementTests(unittest.TestCase):
 
     def test_bad_target_and_empty_description(self):
         client = MagicMock()
-        with patch("jarvis_vision._get_client", return_value=client):
+        with patch("jarvis_vision.get_client", return_value=client):
             self.assertFalse(jarvis_vision.locate_element("Save", "desktop").ok)
             self.assertFalse(jarvis_vision.locate_element("  ", "screen").ok)
         client.assert_not_called()
 
     def test_capture_failure(self):
         client = MagicMock()
-        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=None), patch("jarvis_vision._get_client", return_value=client):
+        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=None), patch("jarvis_vision.get_client", return_value=client):
             self.assertFalse(jarvis_vision.locate_element("Save", "screen").ok)
         client.assert_not_called()
 
@@ -184,7 +209,7 @@ class LocateElementTests(unittest.TestCase):
 
     def test_execute_tool_wiring(self):
         client = _FakeClient(['{"marker": 72}', "YES", '{"marker": 15}', "YES"])
-        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(Image.new("RGB", (1920, 1080)), (0, 0))), patch("jarvis_vision._get_client", return_value=client), patch("jarvis_windows.audit_action"):
+        with patch("jarvis_vision.os.name", "nt"), patch("jarvis_vision._capture_with_origin", return_value=(Image.new("RGB", (1920, 1080)), (0, 0))), patch("jarvis_vision.get_client", return_value=client), patch("jarvis_windows.audit_action"):
             result = jarvis_tools.execute_tool("locate_element", {"description": "the SAVE button", "target": "screen"})
         self.assertTrue(result.ok)
         self.assertIn("x", result.data)

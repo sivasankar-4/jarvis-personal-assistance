@@ -1,0 +1,31 @@
+........................................................................ [ 10%]
+........................................................................ [ 21%]
+.................................................................... [ 31%]
+........................................................................ [ 42%]
+........................................................... [ 51%]
+..................................................................... [ 61%]
+............................................... [ 68%]
+...................................................................... [ 78%]
+.............................................................................................F................................................      [100%]
+================================== FAILURES ===================================
+_ VoiceReliabilityAndConciseResponseTests.test_tts_worker_completes_synchronously_with_audible_playback _
+tests\test_jarvis_voice_reliability.py:262: in test_tts_worker_completes_synchronously_with_audible_playback
+    self.assertLess(elapsed, 0.25)
+E   AssertionError: 0.25 not less than 0.25
+============================== warnings summary ===============================
+.venv\Lib\site-packages\speech_recognition\__init__.py:7
+  C:\Users\Siva\OneDrive\Desktop\Jarvis\.venv\Lib\site-packages\speech_recognition\__init__.py:7: DeprecationWarning: 'aifc' is deprecated and slated for removal in Python 3.13
+    import aifc
+
+.venv\Lib\site-packages\speech_recognition\__init__.py:8
+  C:\Users\Siva\OneDrive\Desktop\Jarvis\.venv\Lib\site-packages\speech_recognition\__init__.py:8: DeprecationWarning: 'audioop' is deprecated and slated for removal in Python 3.13
+    import audioop
+
+tests/test_jarvis_locate_element.py::LocateElementTests::test_marker_drawn
+  C:\Users\Siva\OneDrive\Desktop\Jarvis\tests\test_jarvis_locate_element.py:157: DeprecationWarning: Image.Image.getdata is deprecated and will be removed in Pillow 14 (2027-10-15). Use get_flattened_data instead.
+    self.assertTrue(any(red > 180 and green < 90 and blue < 90 for red, green, blue in marked.convert("RGB").getdata()))
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_jarvis_voice_reliability.py::VoiceReliabilityAndConciseResponseTests::test_tts_worker_completes_synchronously_with_audible_playback
+1 failed, 670 passed, 3 warnings, 116 subtests passed in 315.98s (0:05:15)

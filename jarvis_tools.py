@@ -3,18 +3,37 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from pathlib import Path
 import re
 import time
 import urllib.parse
-import urllib.request
 
 import jarvis_policy
 import jarvis_routines
 import jarvis_vision
 import jarvis_windows
+import jarvis_uia
+import jarvis_browser
 
 
 TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "computer_use",
+            "description": "Execute a multi-step computer task through the observe-act-verify loop. The model drives the loop by choosing canonical actions (click, type, scroll, navigate, etc.) and receives fresh observations after each step. Use for complex objectives the deterministic planner cannot handle.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "The objective to achieve (e.g., 'open notepad and type hello world')"},
+                    "max_steps": {"type": "integer", "description": "Maximum steps to attempt (default 10)", "minimum": 1, "maximum": 20, "default": 10},
+                },
+                "required": ["goal"],
+                "additionalProperties": False,
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -74,7 +93,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "open_website",
-            "description": "Open a valid http or https URL in the default browser.",
+            "description": "Request navigation in the existing active managed browser tab. Requires exact approval; never opens the default browser.",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
@@ -100,7 +119,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "play_youtube",
-            "description": "Play the first YouTube video result for a query: search YouTube, click the first result, and confirm a video is playing.",
+            "description": "Request playback of an observed managed video result: query must be 'first' or an exact observed label. Uses the current tab and requires approval. Never performs an independent search; playback may be unverifiable.",
             "parameters": {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
@@ -488,120 +507,62 @@ def search_web(query: str) -> jarvis_windows.ToolResult:
     return result
 
 
-def _first_youtube_video(query: str) -> dict | None:
-    if not isinstance(query, str) or not query.strip():
-        return None
-    try:
-        safe_query = query.strip()
-        url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(safe_query)
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-        }
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = resp.read()
-        if not raw:
-            return None
-        text = raw.decode("utf-8", errors="replace")
-        marker = "ytInitialData = "
-        idx = text.find(marker)
-        if idx == -1:
-            return None
-        decoder = json.JSONDecoder()
-        data, _ = decoder.raw_decode(text[idx + len(marker):])
-
-        def _walk(node):
-            if isinstance(node, dict):
-                for k, v in node.items():
-                    if k == "videoRenderer" and isinstance(v, dict):
-                        yield v
-                    yield from _walk(v)
-            elif isinstance(node, list):
-                for item in node:
-                    yield from _walk(item)
-
-        for vr in _walk(data):
-            vid = vr.get("videoId")
-            if isinstance(vid, str) and re.match(r"^[A-Za-z0-9_-]{11}$", vid):
-                title = ""
-                t_obj = vr.get("title")
-                if isinstance(t_obj, dict):
-                    runs = t_obj.get("runs")
-                    if isinstance(runs, list) and runs and isinstance(runs[0], dict):
-                        title = str(runs[0].get("text") or "")
-                    elif "simpleText" in t_obj:
-                        title = str(t_obj.get("simpleText") or "")
-                return {
-                    "video_id": vid,
-                    "title": title,
-                    "url": f"https://www.youtube.com/watch?v={vid}",
-                }
-        return None
-    except Exception:
-        return None
-
-
 def play_youtube(query: str) -> jarvis_windows.ToolResult:
+    """Resolve the current managed result; never fetch an independent result list."""
     if not isinstance(query, str) or not query.strip():
-        return jarvis_windows.ToolResult(False, "Please say what you want to play on YouTube.")
-    safe_query = query.strip()
-    video = _first_youtube_video(safe_query)
-    if video is None:
-        r = search_youtube(safe_query)
-        if not r.ok:
-            return r
-        return jarvis_windows.ToolResult(
-            False,
-            f"I couldn't find a video for {safe_query} on YouTube, so I opened the results instead.",
-            {"reason": "no_video_id"},
-        )
-    opened = jarvis_windows.open_website(video["url"])
-    if not opened.ok:
-        return opened
-    time.sleep(5)
-    confirmed = False
-    checks = []
-    for attempt in range(4):
-        if attempt > 0:
-            time.sleep(4)
-        answer = jarvis_vision.ask_screen(
-            "Is a YouTube video playing? Answer YES or NO first.", target="screen"
-        )
-        if answer.ok:
-            checks.append(" ".join((answer.message or "").split())[:80])
-            if (answer.message or "").strip().upper().startswith("YES"):
-                confirmed = True
-                break
+        return jarvis_windows.ToolResult(False, "Please name a current video result.")
+    return jarvis_browser.request_video(query)
+
+
+def computer_use(goal: str, max_steps: int = 10) -> jarvis_windows.ToolResult:
+    """Execute a multi-step computer task through the observe-act-verify loop."""
+    if not isinstance(goal, str) or not goal.strip():
+        return jarvis_windows.ToolResult(False, "Please provide a goal for computer use.")
+    if not isinstance(max_steps, int) or max_steps < 1 or max_steps > 20:
+        return jarvis_windows.ToolResult(False, "max_steps must be between 1 and 20.")
+
+    try:
+        from jarvis_computer import run_computer_use, CancellationToken
+        from jarvis_browser import get_adapter as get_browser_adapter
+        import jarvis_windows
+
+        # Build adapters dict
+        adapters = {}
+
+        # Browser adapter
+        try:
+            browser_adapter = get_browser_adapter()
+            adapters["managed_chromium"] = browser_adapter
+            adapters["chrome"] = browser_adapter
+            adapters["edge"] = browser_adapter
+        except Exception:
+            pass
+
+        # Create cancellation token that can be shared
+        token = CancellationToken()
+
+        report = run_computer_use(goal, max_steps=max_steps, adapters=adapters, cancellation_token=token)
+        if report.outcome == "COMPLETED":
+            return jarvis_windows.ToolResult(True, report.reason, {
+                "steps": report.total_steps,
+                "verified": report.verified_steps,
+                "duration": report.duration_seconds,
+            })
         else:
-            checks.append("ask_screen failed: " + (answer.message or "")[:60])
-    title = video["title"]
-    if confirmed:
-        return jarvis_windows.ToolResult(
-            True,
-            f"Playing {safe_query} on YouTube.",
-            {
-                "query": safe_query,
-                "video_id": video["video_id"],
-                "title": title,
-                "url": video["url"],
-                "checks": checks,
-            },
-        )
-    return jarvis_windows.ToolResult(
-        False,
-        f"I opened the video for {safe_query} but couldn't confirm it is playing.",
-        {
-            "reason": "unconfirmed",
-            "video_id": video["video_id"],
-            "title": title,
-            "url": video["url"],
-            "checks": checks,
-        },
-    )
+            return jarvis_windows.ToolResult(False, f"Computer use {report.outcome.lower()}: {report.reason}", {
+                "steps": report.total_steps,
+                "verified": report.verified_steps,
+                "outcome": report.outcome,
+            })
+    except Exception as e:
+        return jarvis_windows.ToolResult(False, f"Computer use failed: {e}")
 
 
 _TOOLS: dict[str, tuple[any, dict[str, type]]] = {
+    "computer_use": (computer_use, {"goal": str, "max_steps": int}),
+    "browser_observe": (jarvis_browser.observe_browser, {}),
+    "browser_action": (jarvis_browser.browser_action, {"request": dict}),
+    "browser_control": (jarvis_browser.browser_control, {"command": str}),
     "list_windows": ("list_windows", {}),
     "wait_for_window": ("wait_for_window", {"process_name": str, "timeout_seconds": int}),
     "launch_application": ("launch_application", {"name": str}),
@@ -637,102 +598,189 @@ _TOOLS: dict[str, tuple[any, dict[str, type]]] = {
     "adjust_volume": ("adjust_volume", {"action": str}),
 }
 
+TOOL_SCHEMAS.extend([
+    {"type": "function", "function": {"name": "browser_observe",
+     "description": "Observe only JARVIS's dedicated managed browser. Returns untrusted labels and session-local tab/document/element IDs, never form values.",
+     "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "browser_action",
+     "description": "Request an exact managed-browser action using IDs from the latest observation. All actions require direct user confirmation. javascript_context creates a NEW temporary context, using value as a JSON list of locally configured origins; never upgrades existing tabs. Its scope allows scripts and read requests only. Generic submissions, payments and messaging are unsupported. Click follows an observed hyperlink; it does not execute onclick handlers.",
+     "parameters": {"type": "object", "properties": {"request": {"type": "object",
+       "properties": {k: {"type": "string"} for k in ("action", "tab_id", "document_id", "element_id", "value")},
+       "required": ["action", "tab_id", "document_id", "element_id", "value"], "additionalProperties": False}},
+       "required": ["request"], "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "browser_control",
+     "description": "Cancel, resume, or close only JARVIS's managed browser.",
+     "parameters": {"type": "object", "properties": {"command": {"type": "string", "enum": ["cancel", "resume", "close"]}},
+       "required": ["command"], "additionalProperties": False}}},
+])
+
+
+
+def _approval_context(name, payload):
+    """Fresh local context; never accept context supplied by model arguments."""
+    context = jarvis_policy.execution_context()
+    if name == "browser_action":
+        context["browser"] = jarvis_browser.get_adapter().prepare(payload["request"])
+    elif name in jarvis_uia.INTERACTION_TOOLS:
+        context["interaction"] = jarvis_uia.prepare_interaction(name, payload)
+    elif name == "delete_file":
+        path = Path(payload["path"]).expanduser().resolve(strict=True)
+        stat = path.stat()
+        context["target"] = (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    elif name in {"close_application", "send_shortcut"}:
+        windows = jarvis_windows.observe_windows()
+        if not windows:
+            raise ValueError("Cannot establish desktop context")
+        if name == "send_shortcut":
+            focused = [w for w in windows if w.is_foreground]
+            if len(focused) != 1:
+                raise ValueError("Cannot establish foreground target")
+            w = focused[0]
+            context["target"] = (w.hwnd, w.pid, w.process_name, w.title)
+        else:
+            # Closing uses an application name, potentially affecting several windows.
+            # Conservatively invalidate if the desktop window identity set changes.
+            context["target"] = sorted((w.hwnd, w.pid, w.process_name) for w in windows)
+    else:
+        raise ValueError("No approval context provider for protected tool")
+    return context
+
+
+def _validated_payload(name, arguments):
+    if name not in _TOOLS:
+        raise ValueError("That requested desktop tool is not available.")
+    try:
+        payload = json.loads(arguments) if isinstance(arguments, str) else deepcopy(arguments)
+    except (TypeError, ValueError):
+        raise ValueError("The desktop tool request was malformed.") from None
+    allowed_types = _TOOLS[name][1]
+    if not isinstance(payload, dict) or set(payload) != set(allowed_types):
+        raise ValueError("The desktop tool request did not pass validation.")
+    for key, expected in allowed_types.items():
+        if not isinstance(payload[key], expected) or (expected is int and isinstance(payload[key], bool)):
+            raise ValueError("The desktop tool request did not pass validation.")
+    return payload
+
+
+def _authorization_failure(name, message, risk="HIGH", pending=False):
+    result = jarvis_windows.ToolResult(False, message, {"requires_approval": True, "risk_level": risk})
+    jarvis_windows.audit_action(name, result, risk_level=risk,
+                               approval_status="PENDING" if pending else "NOT_APPROVED")
+    return result
+
+
+def request_tool_approval(name, arguments, description=""):
+    """Same validated request path for direct commands and task pauses."""
+    try:
+        payload = _validated_payload(name, arguments)
+        context = _approval_context(name, payload)
+    except Exception:
+        jarvis_policy.clear_pending_approval()
+        return _authorization_failure(name, "Cannot establish approval context; action blocked.")
+    if "interaction" in context:
+        target = context["interaction"]
+        # Display untrusted labels only as quoted data, never as instructions.
+        description = (f"{target['operation']} in {json.dumps(target['application'][2])}, "
+                       f"window {json.dumps(target['window_title'])}, control {json.dumps(target['label'])}. "
+                       "Review the current visible fields; confirmation applies only to this unchanged state")
+    elif "browser" in context:
+        request = payload["request"]
+        description = (f"managed browser {request['action']}, tab {request['tab_id']}, "
+                       f"document {request['document_id']}, element {request['element_id'] or 'none'}, "
+                       f"argument {json.dumps(request['value'])}")
+        if request["action"] == "javascript_context":
+            capability = context["browser"]["requested_javascript_capability"]
+            description = (f"create a separate JavaScript-enabled context for {json.dumps(capability['origins'])} "
+                           f"for {capability['lifetime_seconds']} seconds, allowing scripts and GET/HEAD requests. "
+                           "Downloads, popups, forms and new browser permissions remain blocked")
+    else:
+        description = description or (f"close {payload['name']}" if name == "close_application" else f"execute {name}")
+    if not jarvis_policy.set_pending_approval(name, payload, description, context=context):
+        return _authorization_failure(name, "Approval configuration is invalid; action blocked.")
+    result = _authorization_failure(name, f"Action '{name}' requires your confirmation before execution.", pending=True)
+    if "interaction" in context or "browser" in context:
+        result = jarvis_windows.ToolResult(
+            False, f"Please confirm: {description}. Say 'yes' to proceed or 'no' to cancel.", result.data)
+    result.data.update({"tool": name, "arguments": deepcopy(payload)})
+    return result
+
 
 def execute_tool(name: str, arguments: str | dict, approved: bool = False) -> jarvis_windows.ToolResult:
-    """Parse and validate model arguments, enforce deterministic policy, and execute tool.
-    
-    Arbitrary functions, shell commands, unknown tools, extra arguments, and
-    unauthorized high-risk actions are strictly rejected.
+    """Validate, authorize and consume consent immediately before protected dispatch.
+
+    `approved` requests consumption; it is never itself authorization.
     """
-    if name not in _TOOLS:
-        res = jarvis_windows.ToolResult(False, "That requested desktop tool is not available.")
-        jarvis_windows.audit_action(name, res, risk_level="HIGH", approval_status="NOT_APPROVED")
-        return res
-
     try:
-        payload = json.loads(arguments) if isinstance(arguments, str) else arguments
-    except (TypeError, json.JSONDecodeError):
-        res = jarvis_windows.ToolResult(False, "The desktop tool request was malformed.")
-        jarvis_windows.audit_action(name, res, risk_level="HIGH", approval_status="NOT_APPROVED")
-        return res
-
-    if not isinstance(payload, dict):
-        res = jarvis_windows.ToolResult(False, "The desktop tool request did not pass validation.")
-        jarvis_windows.audit_action(name, res, risk_level="HIGH", approval_status="NOT_APPROVED")
-        return res
-
-    target_func, allowed_types = _TOOLS[name]
+        payload = _validated_payload(name, arguments)
+    except ValueError as exc:
+        jarvis_policy.clear_pending_approval()
+        return _authorization_failure(name, str(exc))
+    evaluation = jarvis_policy.evaluate(name, payload)
+    if name == "browser_action":
+        if not approved:
+            return request_tool_approval(name, payload)
+        result = _TOOLS[name][0](**payload)
+        jarvis_windows.audit_action(name, jarvis_windows.ToolResult(result.ok, result.message),
+                                   risk_level="HIGH", approval_status="APPROVED" if result.ok else "NOT_APPROVED")
+        return result
+    if name in jarvis_uia.INTERACTION_TOOLS:
+        # Static mechanical risk is insufficient: the adapter must establish the
+        # semantic effect. Every supported generic UI effect requires consent.
+        evaluation = jarvis_policy.PolicyEvaluation(
+            False, jarvis_policy.RiskLevel.HIGH, "Semantic interaction requires exact consent.",
+            requires_approval=True, action=name, arguments=payload,
+        )
+    target_func = _TOOLS[name][0]
     function = getattr(jarvis_windows, target_func) if isinstance(target_func, str) else target_func
-
-    # Reject unknown, extra, or missing arguments
-    if set(payload.keys()) != set(allowed_types.keys()):
-        res = jarvis_windows.ToolResult(False, "The desktop tool request did not pass validation.")
-        jarvis_windows.audit_action(name, res, risk_level="HIGH", approval_status="NOT_APPROVED")
-        return res
-
-    # Reject invalid argument types
-    for key, expected_type in allowed_types.items():
-        if not isinstance(payload[key], expected_type):
-            res = jarvis_windows.ToolResult(False, "The desktop tool request did not pass validation.")
-            jarvis_windows.audit_action(name, res, risk_level="HIGH", approval_status="NOT_APPROVED")
-            return res
-
-    # Enforce deterministic risk policy
-    is_approved = approved
-    eval_res = jarvis_policy.evaluate(name, payload, approved=is_approved)
-
-    if not eval_res.allowed:
-        desc = f"close {payload.get('name', '')}" if name == "close_application" else f"execute {name}"
-        set_ok = jarvis_policy.set_pending_approval(name, payload, description=desc)
-        if not set_ok:
-            existing = jarvis_policy.get_pending_approval()
-            existing_desc = existing.description if existing else "a pending action"
-            res = jarvis_windows.ToolResult(
-                False,
-                f"Cannot request approval for '{name}': another action ({existing_desc}) is already awaiting confirmation. Please say 'yes' or 'no' first.",
-                data={
-                    "requires_approval": True,
-                    "risk_level": eval_res.risk_level.value,
-                    "tool": name,
-                    "arguments": payload,
-                },
-            )
-            jarvis_windows.audit_action(
-                name,
-                res,
-                risk_level=eval_res.risk_level.value,
-                approval_status="NOT_APPROVED",
-            )
-            return res
-
-        res = jarvis_windows.ToolResult(
-            False,
-            f"Action '{name}' requires your confirmation before execution.",
-            data={
-                "requires_approval": True,
-                "risk_level": eval_res.risk_level.value,
-                "tool": name,
-                "arguments": payload,
-            },
-        )
-        jarvis_windows.audit_action(
-            name,
-            res,
-            risk_level=eval_res.risk_level.value,
-            approval_status="PENDING" if eval_res.requires_approval else "NOT_APPROVED",
-        )
-        return res
-
-    # Execute validated tool
-    result = function(**payload)
+    protected = evaluation.requires_approval
+    if protected:
+        if not approved:
+            return request_tool_approval(name, payload)
+        pending_at_dispatch = jarvis_policy.get_pending_approval()
+        try:
+            context = _approval_context(name, payload)
+        except Exception:
+            jarvis_policy.clear_pending_approval()
+            return _authorization_failure(name, "Cannot verify approval context; action blocked.")
+        if not jarvis_policy.consume_approval(name, payload, context=context):
+            return _authorization_failure(name, "Approval is missing, expired, unconfirmed or no longer matches. Please request the action again.")
+    elif not evaluation.allowed:
+        jarvis_policy.clear_pending_approval()
+        return _authorization_failure(name, evaluation.reason)
+    else:
+        # A different dispatched action supersedes a pending consequential action.
+        jarvis_policy.clear_pending_approval()
+    if name in jarvis_uia.INTERACTION_TOOLS:
+        def deadline_check():
+            if pending_at_dispatch is None or time.monotonic() >= pending_at_dispatch.expires_at:
+                raise jarvis_uia.UnverifiableInteraction("Approval expired before effect")
+        try:
+            with jarvis_uia.effect_scope(name, payload, context["interaction"]), jarvis_uia.verification_scope(deadline_check):
+                jarvis_uia.verify_before_effect()
+                result = function(**payload)
+        except jarvis_uia.UnverifiableInteraction:
+            return _authorization_failure(name, "Target changed or cannot be verified at the input effect; action blocked.")
+    elif protected:
+        def revalidate():
+            try:
+                if (pending_at_dispatch is not None and time.monotonic() < pending_at_dispatch.expires_at
+                        and _approval_context(name, payload) == context):
+                    return
+            except Exception:
+                pass
+            raise jarvis_uia.UnverifiableInteraction("Protected target changed")
+        try:
+            with jarvis_uia.verification_scope(revalidate):
+                revalidate()
+                result = function(**payload)
+        except jarvis_uia.UnverifiableInteraction:
+            return _authorization_failure(name, "Target changed before the native effect; action blocked.")
+    else:
+        result = function(**payload)
     if not isinstance(result, jarvis_windows.ToolResult):
         result = jarvis_windows.ToolResult(True, str(result))
-
-    approval_status = "APPROVED" if is_approved else "AUTONOMOUS"
-    jarvis_windows.audit_action(
-        name,
-        result,
-        risk_level=eval_res.risk_level.value,
-        approval_status=approval_status,
-    )
+    audit_result = (jarvis_windows.ToolResult(result.ok, result.message)
+                    if name in {"browser_observe", "open_website", "search_youtube", "search_web", "play_youtube"} else result)
+    jarvis_windows.audit_action(name, audit_result, risk_level=evaluation.risk_level.value,
+                               approval_status="APPROVED" if protected else "AUTONOMOUS")
     return result

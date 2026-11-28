@@ -62,7 +62,7 @@ class JarvisSTTWhisperTests(unittest.TestCase):
                 "model": "whisper-large-v3-turbo",
                 "file": ("command.wav", SENTINEL_WAV),
                 "language": "en",
-                "response_format": "text",
+                "response_format": "verbose_json",
             },
         )
         recognizer.recognize_google.assert_not_called()
@@ -117,7 +117,7 @@ class JarvisSTTWhisperTests(unittest.TestCase):
             result = jarvis_voice.transcribe_audio(recognizer, audio)
 
         self.assertEqual(result, "from google")
-        recognizer.recognize_google.assert_called_once_with(audio)
+        recognizer.recognize_google.assert_called_once_with(audio, show_all=True)
 
     def test_whisper_fallback_error_mapping_request_error(self):
         fake_client = FakeClient(side_effect=RuntimeError("Whisper failed"))
@@ -165,7 +165,7 @@ class JarvisSTTWhisperTests(unittest.TestCase):
 
         self.assertEqual(result, "from google")
         self.assertIsNone(jarvis_voice._groq_stt_client)
-        recognizer.recognize_google.assert_called_once_with(audio)
+        recognizer.recognize_google.assert_called_once_with(audio, show_all=True)
 
     def test_pause_default(self):
         env_copy = os.environ.copy()

@@ -13,14 +13,48 @@ import jarvis_vision
 class _FakeClient:
     def __init__(self, replies):
         self.replies = list(replies)
-        self.create = MagicMock(side_effect=self._create)
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+        self.calls = []
 
-    def _create(self, **kwargs):
-        reply = self.replies.pop(0)
+    def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+        from jarvis_llm import Message
+        self.calls.append({"messages": messages, "tools": tools})
+        # Determine response based on the LAST user message content
+        user_content = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user" and msg.get("content"):
+                if isinstance(msg["content"], list):
+                    for part in msg["content"]:
+                        if part.get("type") == "text":
+                            user_content += part.get("text", "")
+                elif isinstance(msg["content"], str):
+                    user_content += msg["content"]
+                break
+
+        # Determine which reply to use based on user message content
+        if "grid of numbered markers" in user_content:
+            # SoM locate call - return marker
+            reply = self.replies.pop(0) if self.replies else '{"marker": 1}'
+        elif "red circle" in user_content or "red rectangle" in user_content or "YES or NO" in user_content:
+            # Confirmation call
+            reply = self.replies.pop(0) if self.replies else "YES"
+        elif "Find the center" in user_content:
+            # Coarse locate call
+            reply = self.replies.pop(0) if self.replies else '{"x": 500, "y": 500}'
+        else:
+            reply = "YES"
+
         if isinstance(reply, Exception):
             raise reply
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+        return Message(content=reply, tool_calls=None)
+
+    def vision(self, image_bytes, question, target="screen", max_tokens=300):
+        if self.replies:
+            reply = self.replies.pop(0)
+        else:
+            reply = '{"marker": 1}' if "marker" in question else '{"x": 500, "y": 500}'
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 class CoarseRetryTests(unittest.TestCase):
@@ -39,10 +73,10 @@ class CoarseRetryTests(unittest.TestCase):
         capture_mock = MagicMock(side_effect=[(img, (0, 0)), (img, (0, 0))])
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(client.create.call_count, 6)
+        self.assertEqual(len(client.calls), 6)
         self.assertEqual(capture_mock.call_count, 2)
 
     # --- (2) absent then found (active_window) -> success, 3 calls, 2 captures ---
@@ -54,10 +88,10 @@ class CoarseRetryTests(unittest.TestCase):
         capture_mock = MagicMock(side_effect=[(img, (100, 50)), (img, (100, 50))])
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Start button", "active_window")
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(client.create.call_count, 3)
+        self.assertEqual(len(client.calls), 3)
         self.assertEqual(capture_mock.call_count, 2)
 
     # --- (3) NO twice -> second unconfirmed failure, no coords ---
@@ -68,7 +102,7 @@ class CoarseRetryTests(unittest.TestCase):
         capture_mock = MagicMock(side_effect=[(img, (0, 0)), (img, (0, 0))])
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
         self.assertNotIn("x", result.data)

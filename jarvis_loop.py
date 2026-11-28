@@ -17,6 +17,7 @@ import jarvis_tasks
 from jarvis_planner import grounded_click
 from jarvis_tools import execute_tool
 from jarvis_vision import ask_screen
+from jarvis_computer import CancellationToken
 
 MAX_LOOP_STEPS = 5
 
@@ -122,12 +123,15 @@ def _report(objective, steps, outcome, reason):
     return "\n".join(lines)
 
 
-def run_gui_loop(objective):
+def run_gui_loop(objective, cancellation_token: CancellationToken | None = None):
+    from jarvis_computer import CancellationToken
+    token = cancellation_token or CancellationToken()
     steps = []
     previous_observation = None
     outcome = None
     reason = ""
     for iteration in range(1, MAX_LOOP_STEPS + 1):
+        token.check()  # Check for cancellation before each iteration
         observed = ask_screen(_OBSERVE_QUESTION.format(goal=objective), "screen")
         if not observed.ok:
             outcome, reason = "FAILED", f"I couldn't observe the screen: {observed.message}"
@@ -156,6 +160,7 @@ def run_gui_loop(objective):
             outcome, reason = "PARTIAL", f"I got stuck: {choice['stuck']}"
             break
         tool_name, arguments = _tool_for(choice)
+        token.check()  # Cancellation check before tool execution
         evaluation = jarvis_policy.evaluate(tool_name, arguments)
         if not evaluation.allowed or evaluation.requires_approval:
             outcome, reason = "PARTIAL", (
