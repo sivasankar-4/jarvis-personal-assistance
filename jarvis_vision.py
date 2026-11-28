@@ -220,19 +220,14 @@ def _coarse_locate_attempt(client, image, description, target):
     marker.line((mx, my - 15, mx, my + 15), fill=(255, 0, 0), width=4)
     marker_buffer = io.BytesIO()
     marked_image.save(marker_buffer, format="JPEG", quality=70)
-    marker_uri = "data:image/jpeg;base64," + base64.b64encode(marker_buffer.getvalue()).decode("ascii")
     try:
-        confirmation = client.chat(
-            messages=[
-                {"role": "system", "content": "You verify UI element locations in screenshots. Answer with exactly one word."},
-                {"role": "user", "content": [
-                    {"type": "text", "text": f"A red circle marks a location in this screenshot. Is the circled location on {description}? Reply with ONLY the word YES or NO."},
-                    {"type": "image_url", "image_url": {"url": marker_uri}},
-                ]},
-            ],
-            max_completion_tokens=10,
+        confirmation = client.vision(
+            marker_buffer.getvalue(),
+            f"A red circle marks a location in this screenshot. Is the circled location on {description}? Reply with ONLY the word YES or NO.",
+            target,
+            max_tokens=10,
         )
-        confirmed = (confirmation.choices[0].message.content or "").strip().upper().startswith("YES")
+        confirmed = (confirmation or "").strip().upper().startswith("YES")
     except Exception:
         confirmed = False
     if not confirmed:
@@ -275,19 +270,14 @@ def _som_coarse_attempt(client, image, description, target):
     cell_draw.rectangle((left, top, right, bottom), outline=(255, 0, 0), width=3)
     cell_buffer = io.BytesIO()
     cell_image.save(cell_buffer, format="JPEG", quality=70)
-    cell_uri = "data:image/jpeg;base64," + base64.b64encode(cell_buffer.getvalue()).decode("ascii")
     try:
-        confirmation = client.chat(
-            messages=[
-                {"role": "system", "content": "You verify UI element locations in screenshots. Answer with exactly one word."},
-                {"role": "user", "content": [
-                    {"type": "text", "text": f"A red rectangle marks one region of this screenshot. Is {description} inside the red rectangle? Reply with ONLY the word YES or NO."},
-                    {"type": "image_url", "image_url": {"url": cell_uri}},
-                ]},
-            ],
-            max_completion_tokens=10,
+        confirmation = client.vision(
+            cell_buffer.getvalue(),
+            f"A red rectangle marks one region of this screenshot. Is {description} inside the red rectangle? Reply with ONLY the word YES or NO.",
+            target,
+            max_tokens=10,
         )
-        confirmed = (confirmation.choices[0].message.content or "").strip().upper().startswith("YES")
+        confirmed = (confirmation or "").strip().upper().startswith("YES")
     except Exception:
         confirmed = False
     if not confirmed:
@@ -388,20 +378,14 @@ def locate_element(description: str, target: str) -> ToolResult:
         refine_marker.line((refine_x, refine_y - 9, refine_x, refine_y + 9), fill=(255, 0, 0), width=3)
         refine_buffer = io.BytesIO()
         refine_marked.save(refine_buffer, format="JPEG", quality=70)
-        refine_marker_uri = "data:image/jpeg;base64," + base64.b64encode(refine_buffer.getvalue()).decode("ascii")
         try:
-            refine_confirmation = client.chat(
-                model=_vision_model(),
-                messages=[
-                    {"role": "system", "content": "You verify UI element locations in screenshots. Answer with exactly one word."},
-                    {"role": "user", "content": [
-                        {"type": "text", "text": f"A red circle marks a location in this screenshot. Is the center of the red crosshair exactly on {description}? Reply with ONLY the word YES or NO."},
-                        {"type": "image_url", "image_url": {"url": refine_marker_uri}},
-                    ]},
-                ],
-                max_completion_tokens=10,
+            refine_confirmation = client.vision(
+                refine_buffer.getvalue(),
+                f"A red circle marks a location in this screenshot. Is the center of the red crosshair exactly on {description}? Reply with ONLY the word YES or NO.",
+                target,
+                max_tokens=10,
             )
-            refine_confirmed = (refine_confirmation.choices[0].message.content or "").strip().upper().startswith("YES")
+            refine_confirmed = (refine_confirmation or "").strip().upper().startswith("YES")
         except Exception:
             refine_confirmed = False
         if not refine_confirmed:

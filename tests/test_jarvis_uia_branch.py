@@ -2,7 +2,6 @@
 
 import os
 import unittest
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from PIL import Image
@@ -13,31 +12,45 @@ import jarvis_vision
 class _FakeClient:
     def __init__(self, replies):
         self.replies = list(replies)
-        self.create = MagicMock(side_effect=self._create)
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+        self.calls = []
 
-    def _create(self, **kwargs):
+    def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+        from jarvis_llm import Message
+        self.calls.append({"messages": messages, "tools": tools})
+        # Determine response based on the LAST user message content
+        user_content = ""
+        for msg in reversed(messages):
+            if msg.get("role") == "user" and msg.get("content"):
+                if isinstance(msg["content"], list):
+                    for part in msg["content"]:
+                        if part.get("type") == "text":
+                            user_content += part.get("text", "")
+                elif isinstance(msg["content"], str):
+                    user_content += msg["content"]
+                break
+
+        if "grid of numbered markers" in user_content:
+            reply = self.replies.pop(0) if self.replies else '{"marker": 1}'
+        elif "YES or NO" in user_content:
+            reply = self.replies.pop(0) if self.replies else "YES"
+        elif "Find the center" in user_content:
+            reply = self.replies.pop(0) if self.replies else '{"x": 500, "y": 500}'
+        else:
+            reply = "YES"
+
+        if isinstance(reply, Exception):
+            raise reply
+        return Message(content=reply, tool_calls=None)
+
+    def vision(self, image_bytes, question, target="screen", max_tokens=300):
+        self.calls.append({"vision": question, "image_bytes": image_bytes})
         if self.replies:
             reply = self.replies.pop(0)
         else:
-            messages = kwargs.get("messages", [])
-            content = messages[-1]["content"] if messages else ""
-            txt = ""
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
-                        txt += part.get("text", "")
-            elif isinstance(content, str):
-                txt = content
-            if "YES or NO" in txt:
-                reply = "YES"
-            elif "marker" in txt:
-                reply = '{"marker": 1}'
-            else:
-                reply = '{"x": 500, "y": 500}'
+            reply = '{"marker": 1}' if "marker" in question else '{"x": 500, "y": 500}'
         if isinstance(reply, Exception):
             raise reply
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+        return reply
 
 
 class JarvisUiaBranchTests(unittest.TestCase):
@@ -45,7 +58,7 @@ class JarvisUiaBranchTests(unittest.TestCase):
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_uia.find_element_point", return_value=(628, 1050)), \
              patch("jarvis_vision._capture_with_origin", side_effect=RuntimeError("capture called")), \
-             patch("jarvis_vision._get_client", side_effect=RuntimeError("client called")):
+             patch("jarvis_vision.get_client", side_effect=RuntimeError("client called")):
             result = jarvis_vision.locate_element("the Start button", "screen")
 
         self.assertTrue(result.ok)
@@ -63,7 +76,7 @@ class JarvisUiaBranchTests(unittest.TestCase):
              patch.dict(os.environ, {"GROQ_API_KEY": "test-key"}, clear=False), \
              patch("jarvis_uia.find_element_point", return_value=None), \
              patch("jarvis_vision._capture_with_origin", return_value=(image, (0, 0))) as mock_capture, \
-             patch("jarvis_vision._get_client", return_value=client) as mock_get_client:
+             patch("jarvis_vision.get_client", return_value=client) as mock_get_client:
             result = jarvis_vision.locate_element("the Start button", "screen")
 
         self.assertTrue(mock_capture.called)

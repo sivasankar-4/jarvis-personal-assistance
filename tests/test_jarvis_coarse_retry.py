@@ -48,6 +48,7 @@ class _FakeClient:
         return Message(content=reply, tool_calls=None)
 
     def vision(self, image_bytes, question, target="screen", max_tokens=300):
+        self.calls.append({"vision": question, "image_bytes": image_bytes})
         if self.replies:
             reply = self.replies.pop(0)
         else:
@@ -117,7 +118,7 @@ class CoarseRetryTests(unittest.TestCase):
         capture_mock = MagicMock(return_value=(img, (0, 0)))
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("couldn't work out where", result.message)
@@ -131,7 +132,7 @@ class CoarseRetryTests(unittest.TestCase):
         capture_mock = MagicMock(return_value=(img, (0, 0)))
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("RuntimeError", result.message)
@@ -146,10 +147,10 @@ class CoarseRetryTests(unittest.TestCase):
         capture_mock = MagicMock(return_value=(img, (0, 0)))
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertTrue(result.ok, result.message)
-        self.assertEqual(client.create.call_count, 4)
+        self.assertEqual(len(client.calls), 4)
         self.assertEqual(capture_mock.call_count, 1)
 
     # --- (7) attempt-2 confirmed but refine-confirm NO -> fail-closed, 2 captures, refine ran once ---
@@ -161,12 +162,12 @@ class CoarseRetryTests(unittest.TestCase):
         capture_mock = MagicMock(side_effect=[(img, (0, 0)), (img, (0, 0))])
         with patch("jarvis_vision.os.name", "nt"), \
              patch("jarvis_vision._capture_with_origin", side_effect=capture_mock), \
-             patch("jarvis_vision._get_client", return_value=client):
+             patch("jarvis_vision.get_client", return_value=client):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("couldn't confirm", result.message)
         # 6 calls total: 2 coarse-locate + 2 cell-confirm + 1 refine-locate + 1 refine-confirm
-        self.assertEqual(client.create.call_count, 6)
+        self.assertEqual(len(client.calls), 6)
         self.assertEqual(capture_mock.call_count, 2)
 
 

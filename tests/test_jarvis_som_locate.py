@@ -50,6 +50,7 @@ class _FakeClient:
         return Message(content=reply, tool_calls=None)
 
     def vision(self, image_bytes, question, target="screen", max_tokens=300):
+        self.calls.append({"vision": question, "image_bytes": image_bytes})
         if self.replies:
             reply = self.replies.pop(0)
         else:
@@ -103,9 +104,9 @@ class SomLocateTests(unittest.TestCase):
 
         # Check call 1 (cell confirm image) carries NO grid
         cell_call = client.calls[1]
-        self.assertIn("red rectangle", cell_call["messages"][1]["content"][0]["text"])
-        cell_uri = cell_call["messages"][1]["content"][1]["image_url"]["url"]
-        cell_bytes = base64.b64decode(cell_uri.split(",", 1)[1])
+        self.assertIn("vision", cell_call)
+        self.assertIn("red rectangle", cell_call["vision"])
+        cell_bytes = cell_call["image_bytes"]
         with Image.open(io.BytesIO(cell_bytes)) as cell_img:
             # Marker 1 in a grid-marked image would have a red dot at (40, 40) and black text box.
             # In cell_img, (40, 40) must be white (255, 255, 255) since cell_image is a copy of sent with only red rect.

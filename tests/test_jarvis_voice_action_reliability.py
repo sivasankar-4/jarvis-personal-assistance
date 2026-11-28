@@ -7,6 +7,7 @@ import jarvis_brain as brain
 import jarvis_intents as intents
 import jarvis_policy as policy
 import jarvis_voice as voice
+from jarvis_llm import Message, ToolCall
 from jarvis_windows import ToolResult
 
 
@@ -130,7 +131,7 @@ def test_turn_response_order():
 
 
 def test_model_duplicate_calls_and_uncertain_dispatch_not_retried(dispatch):
-    call = SimpleNamespace(function=SimpleNamespace(name='browser_action', arguments='{}'))
+    call = ToolCall(name='browser_action', arguments='{}')
     brain._execute_tool_calls([call, call])
     assert dispatch.call_count == 1
     dispatch.side_effect = RuntimeError('effect may have happened')
@@ -140,10 +141,10 @@ def test_model_duplicate_calls_and_uncertain_dispatch_not_retried(dispatch):
 
 def test_ambiguous_model_turn_cannot_use_old_tool(monkeypatch):
     client = Mock()
-    client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='Please clarify.'))])
+    client.chat = Mock(return_value=Message(content='Please clarify.', tool_calls=None))
     monkeypatch.setattr(brain, '_client', client)
     brain._request_with_tools('test', [{'role': 'user', 'content': 'that one'}])
-    assert 'tools' not in client.chat.completions.create.call_args.kwargs
+    assert 'tools' not in client.chat.call_args.kwargs
 
 
 def test_cancelled_cloud_speech_cannot_play_after_next_turn(monkeypatch):
@@ -162,9 +163,9 @@ def test_cancelled_cloud_speech_cannot_play_after_next_turn(monkeypatch):
 
 
 def test_uncertain_tool_is_not_retried_on_another_model(monkeypatch, dispatch):
-    call = SimpleNamespace(function=SimpleNamespace(name='browser_action', arguments='{}'))
+    call = ToolCall(name='browser_action', arguments='{}')
     client = Mock()
-    client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='', tool_calls=[call, call]))])
+    client.chat = Mock(return_value=Message(content='', tool_calls=[call, call]))
     monkeypatch.setattr(brain, '_client', client)
     dispatch.side_effect = RuntimeError('uncertain')
     result = brain._request_with_tools('model', [{'role': 'user', 'content': 'open browser'}])

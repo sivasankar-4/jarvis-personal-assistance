@@ -58,6 +58,7 @@ class _FakeClient:
         return Message(content=reply, tool_calls=None)
 
     def vision(self, image_bytes, question, target="screen", max_tokens=300):
+        self.calls.append({"vision": question, "image_bytes": image_bytes})
         if self.replies:
             reply = self.replies.pop(0)
         else:
@@ -116,7 +117,7 @@ class LocateElementTests(unittest.TestCase):
             result = jarvis_vision.locate_element("the Save button", "screen")
         self.assertFalse(result.ok)
         self.assertIn("couldn't find", result.message)
-        self.assertEqual(client.create.call_count, 2)
+        self.assertEqual(len(client.calls), 2)
 
     def test_prose_wrapped_json(self):
         result, _ = self._locate(Image.new("RGB", (1920, 1080)), (0, 0), 'At {"marker": 72}.', refine_reply='{"marker": 15}')
@@ -165,20 +166,22 @@ class LocateElementTests(unittest.TestCase):
     def test_confirmation_request_content(self):
         result, client = self._locate(Image.new("RGB", (1920, 1080)), (0, 0), '{"marker": 72}', refine_reply='{"marker": 15}')
         self.assertTrue(result.ok)
-        first, second = self._content(client, 0), self._content(client, 1)
-        self.assertIn("red rectangle", second[0]["text"])
-        self.assertIn("the Save button", second[0]["text"])
-        self.assertIn("YES", second[0]["text"])
-        first_uri = next(p["image_url"]["url"] for p in first if p["type"] == "image_url")
-        second_uri = next(p["image_url"]["url"] for p in second if p["type"] == "image_url")
-        self.assertNotEqual(first_uri, second_uri)
+        # calls[0] = coarse SoM locate (chat); calls[1] = cell confirm (vision)
+        locate_call, confirm_call = client.calls[0], client.calls[1]
+        self.assertIn("vision", confirm_call)
+        self.assertIn("red rectangle", confirm_call["vision"])
+        self.assertIn("the Save button", confirm_call["vision"])
+        self.assertIn("YES", confirm_call["vision"])
+        first_uri = next(p["image_url"]["url"] for p in locate_call["messages"][1]["content"] if p["type"] == "image_url")
+        first_bytes = base64.b64decode(first_uri.split(",", 1)[1])
+        self.assertNotEqual(first_bytes, confirm_call["image_bytes"])
 
     def test_marker_drawn(self):
         result, client = self._locate(Image.new("RGB", (1920, 1080)), (0, 0), '{"marker": 72}', refine_reply='{"marker": 15}')
         self.assertTrue(result.ok)
-        content = self._content(client, 1)
-        uri = next(part["image_url"]["url"] for part in content if part["type"] == "image_url")
-        with Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1]))) as marked:
+        # calls[1] = cell confirm (vision); its image carries the red rectangle
+        marked_bytes = client.calls[1]["image_bytes"]
+        with Image.open(io.BytesIO(marked_bytes)) as marked:
             self.assertTrue(any(red > 180 and green < 90 and blue < 90 for red, green, blue in marked.convert("RGB").getdata()))
 
     def test_bad_target_and_empty_description(self):
@@ -302,7 +305,7 @@ class LocateElementTests(unittest.TestCase):
             confirm_reply="YES",
         )
         self.assertTrue(result.ok)
-        self.assertEqual(client.create.call_count, 2)
+        self.assertEqual(len(client.calls), 2)
 
 
 if __name__ == "__main__":

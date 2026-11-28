@@ -321,21 +321,11 @@ class JarvisLoopTests(unittest.TestCase):
 
         captured_messages = []
 
-        class FakeResponse:
-            class Choice:
-                class Message:
-                    content = json.dumps({"stuck": "blocked"})
-                message = Message()
-            choices = [Choice()]
-
         class FakeClient:
-            class Chat:
-                class Completions:
-                    def create(self, **kwargs):
-                        captured_messages.extend(kwargs.get("messages", []))
-                        return FakeResponse()
-                completions = Completions()
-            chat = Chat()
+            def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+                from jarvis_llm import Message
+                captured_messages.extend(messages)
+                return Message(content=json.dumps({"stuck": "blocked"}), tool_calls=None)
 
         try:
             jarvis_brain._client = FakeClient()
