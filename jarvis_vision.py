@@ -1,6 +1,5 @@
 """In-memory, cloud-backed semantic screen inspection for Jarvis."""
 
-import base64
 import ctypes
 import io
 import json
@@ -134,19 +133,16 @@ def _som_locate(client, image, description, spacing):
     marked, markers = _draw_som_grid(image, spacing)
     encoded = io.BytesIO()
     marked.save(encoded, format="JPEG", quality=70)
-    data_uri = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
     try:
-        response = client.chat(
-            messages=[
-                {"role": "system", "content": "You are the eyes of a desktop assistant. You locate UI elements in screenshots."},
-                {"role": "user", "content": [
-                    {"type": "text", "text": f"The screenshot is overlaid with a grid of numbered markers; each number sits at the center of one grid cell. Reply with ONLY a JSON object {{\"marker\": <int>}} giving the number of the marker closest to the center of this element: {description}. If the element is not present, reply {{\"marker\": -1}}."},
-                    {"type": "image_url", "image_url": {"url": data_uri}},
-                ]},
-            ],
+        # _som_locate is screen-only (refine step + screen coarse pass).
+        # vision() carries the image to the vision model; chat() hardcodes
+        # the text-only model and cannot carry images.
+        content = client.vision(
+            encoded.getvalue(),
+            f"The screenshot is overlaid with a grid of numbered markers; each number sits at the center of one grid cell. Reply with ONLY a JSON object {{\"marker\": <int>}} giving the number of the marker closest to the center of this element: {description}. If the element is not present, reply {{\"marker\": -1}}.",
+            "screen",
             max_tokens=100,
-        )
-        content = response.content or ""
+        ) or ""
     except Exception as exc:
         return "api", type(exc).__name__
     match = re.search(r"\{.*?\}", content, re.DOTALL)
@@ -182,19 +178,15 @@ def _coarse_locate_attempt(client, image, description, target):
         sent = sent.resize((round(img_w * scale), round(img_h * scale)), Image.LANCZOS)
     encoded = io.BytesIO()
     sent.save(encoded, format="JPEG", quality=70)
-    data_uri = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
     try:
-        response = client.chat(
-            messages=[
-                {"role": "system", "content": "You are the eyes of a desktop assistant. You locate UI elements in screenshots."},
-                {"role": "user", "content": [
-                    {"type": "text", "text": f"Find the center of this element: {description}. Reply with ONLY a JSON object {{\"x\": <int>, \"y\": <int>}} with coordinates on a 0-1000 scale relative to image width and height. If the element is not present, reply {{\"x\": -1, \"y\": -1}}."},
-                    {"type": "image_url", "image_url": {"url": data_uri}},
-                ]},
-            ],
+        # vision() carries the image to the vision model; chat() hardcodes
+        # the text-only model and cannot carry images.
+        content = client.vision(
+            encoded.getvalue(),
+            f"Find the center of this element: {description}. Reply with ONLY a JSON object {{\"x\": <int>, \"y\": <int>}} with coordinates on a 0-1000 scale relative to image width and height. If the element is not present, reply {{\"x\": -1, \"y\": -1}}.",
+            target,
             max_tokens=100,
-        )
-        content = response.content or ""
+        ) or ""
     except Exception as exc:
         return "fatal", ToolResult(False, f"I couldn't locate that ({type(exc).__name__}).")
     match = re.search(r"\{.*?\}", content, re.DOTALL)

@@ -1,6 +1,5 @@
 """Tests for grounded visual UI element location and confirmation."""
 
-import base64
 import io
 import json
 import os
@@ -89,11 +88,6 @@ class LocateElementTests(unittest.TestCase):
             result = jarvis_vision.locate_element(description, target)
         return result, client
 
-    @staticmethod
-    def _content(client, index):
-        # The mock stores calls in client.calls
-        return client.calls[index]["messages"][1]["content"]
-
     def test_screen_coordinates_corrected(self):
         # Marker 72 on 1280x720 -> candidate (900, 540). Crop origin (660, 300).
         # Refine marker 15 on 480x480 -> (100, 60). Final point: (760, 360).
@@ -102,7 +96,10 @@ class LocateElementTests(unittest.TestCase):
         self.assertEqual((result.data["x"], result.data["y"]), (760, 360))
         self.assertTrue(result.data["confirmed"])
         self.assertIn("(760, 360)", result.message)
-        self.assertIn("the Save button", self._content(client, 0)[0]["text"])
+        # calls[0] is the coarse SoM locate, now a vision() call: its
+        # question must name the element.
+        self.assertIn("vision", client.calls[0])
+        self.assertIn("the Save button", client.calls[0]["vision"])
 
     def test_active_window_origin_added(self):
         result, _ = self._locate(Image.new("RGB", (800, 600)), (100, 50), '{"x": 500, "y": 250}', target="active_window")
@@ -166,14 +163,15 @@ class LocateElementTests(unittest.TestCase):
     def test_confirmation_request_content(self):
         result, client = self._locate(Image.new("RGB", (1920, 1080)), (0, 0), '{"marker": 72}', refine_reply='{"marker": 15}')
         self.assertTrue(result.ok)
-        # calls[0] = coarse SoM locate (chat); calls[1] = cell confirm (vision)
+        # calls[0] = coarse SoM locate (vision); calls[1] = cell confirm (vision)
         locate_call, confirm_call = client.calls[0], client.calls[1]
+        self.assertIn("vision", locate_call)
+        self.assertIn("the Save button", locate_call["vision"])
         self.assertIn("vision", confirm_call)
         self.assertIn("red rectangle", confirm_call["vision"])
         self.assertIn("the Save button", confirm_call["vision"])
         self.assertIn("YES", confirm_call["vision"])
-        first_uri = next(p["image_url"]["url"] for p in locate_call["messages"][1]["content"] if p["type"] == "image_url")
-        first_bytes = base64.b64decode(first_uri.split(",", 1)[1])
+        first_bytes = locate_call["image_bytes"]
         self.assertNotEqual(first_bytes, confirm_call["image_bytes"])
 
     def test_marker_drawn(self):
@@ -230,8 +228,7 @@ class LocateElementTests(unittest.TestCase):
         )
         self.assertTrue(result.ok)
         # Verify refine payload image is 480x480
-        crop_uri = self._content(client, 2)[1]["image_url"]["url"]
-        crop_bytes = base64.b64decode(crop_uri.split(",", 1)[1])
+        crop_bytes = client.calls[2]["image_bytes"]
         with Image.open(io.BytesIO(crop_bytes)) as crop_img:
             self.assertEqual(crop_img.size, (480, 480))
         self.assertEqual((result.data["x"], result.data["y"]), (760, 360))
@@ -247,8 +244,7 @@ class LocateElementTests(unittest.TestCase):
             refine_confirm_reply="YES",
         )
         self.assertTrue(result.ok)
-        crop_uri = self._content(client, 2)[1]["image_url"]["url"]
-        crop_bytes = base64.b64decode(crop_uri.split(",", 1)[1])
+        crop_bytes = client.calls[2]["image_bytes"]
         with Image.open(io.BytesIO(crop_bytes)) as crop_img:
             self.assertEqual(crop_img.size, (480, 480))
         self.assertEqual((result.data["x"], result.data["y"]), (1460, 620))
@@ -306,6 +302,69 @@ class LocateElementTests(unittest.TestCase):
         )
         self.assertTrue(result.ok)
         self.assertEqual(len(client.calls), 2)
+
+
+class _TextOnlyFakeClient:
+    """Mimics the real text model: chat() cannot carry images.
+
+    GroqClient.chat() hardcodes the text-only gpt-oss-20b model, so any
+    locate path still routed through chat() with image_url content is
+    broken live even though a permissive fake would pass it. This fake
+    raises on image content so such a regression fails loudly instead
+    of passing on canned JSON.
+    """
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+        for msg in messages:
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if part.get("type") == "image_url":
+                        raise TypeError("chat() cannot carry image_url content: use vision()")
+        self.calls.append({"messages": messages, "tools": tools})
+        raise AssertionError("chat() must not be called on the locate path")
+
+    def vision(self, image_bytes, question, target="screen", max_tokens=300):
+        self.calls.append({"vision": question, "image_bytes": image_bytes})
+        if self.replies:
+            reply = self.replies.pop(0)
+        else:
+            reply = '{"marker": 1}' if "marker" in question else '{"x": 500, "y": 500}'
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+class LocateUsesVisionModelTests(unittest.TestCase):
+    """Regression: locate must go through vision(), never chat().
+
+    The 62416e0 rewrite left _som_locate and _coarse_locate_attempt on
+    client.chat() with image_url content while GroqClient.chat() hardcodes
+    the text-only model — the suite stayed green because the old fakes
+    accepted image content through chat(). A text-only fake makes that
+    regression fail loudly.
+    """
+
+    def test_som_locate_uses_vision_not_chat(self):
+        client = _TextOnlyFakeClient(['{"marker": 1}'])
+        image = Image.new("RGB", (1280, 720))
+        outcome, payload = jarvis_vision._som_locate(client, image, "the Save button", 80)
+        self.assertEqual(outcome, "found")
+        self.assertEqual(payload, (40, 40))
+        self.assertEqual(len(client.calls), 1)
+        self.assertIn("vision", client.calls[0])
+
+    def test_coarse_locate_uses_vision_not_chat(self):
+        client = _TextOnlyFakeClient(['{"x": 500, "y": 500}', "YES"])
+        image = Image.new("RGB", (800, 600))
+        outcome, payload = jarvis_vision._coarse_locate_attempt(client, image, "the Save button", "active_window")
+        self.assertEqual(outcome, "confirmed")
+        self.assertEqual(payload, (400, 400))
+        self.assertTrue(all("vision" in call for call in client.calls))
 
 
 if __name__ == "__main__":
