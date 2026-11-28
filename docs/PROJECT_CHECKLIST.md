@@ -1,5 +1,12 @@
 # JARVIS project completion checklist
 
+**SCOPE DECISION (user, 2026-11-28): this checklist is the POST-Dec-9 program.**
+The Dec 9, 2026 finish line is **total computer use** — Jarvis can do anything
+on his computer that he could do sitting at it himself, proven by the live
+gates (browser gate + item-3 gate Dec 7, final validation Dec 8), NOT by this
+checklist. Do not use this checklist as the Dec 9 definition of done, and do
+not mark items complete against it until the post-Dec-9 program starts.
+
 User-supplied project scope: 15 modules, 111 tasks, eight implementation stages.
 
 Checklist status: **0/111 checked (0%)**. This preserves the supplied selections; it is not an assessment that the existing project has no implemented capabilities. Mark an item complete only after its acceptance criteria and verification evidence are recorded. Partial implementations remain unchecked.
@@ -95,15 +102,17 @@ Provides a common interface for different applications.
 - [ ] Extensible adapters for third-party applications
 - [ ] Application detection and capability discovery
 
-Module 05 / Task 01 implementation evidence: [managed browser adapter](BROWSER_ADAPTER.md).
-Task 05 passed its scoped acceptance criteria for [controlled JavaScript](CONTROLLED_JAVASCRIPT.md),
-including pinned IPv4/IPv6 connections, native network denial and voice
-cleanup. The complete run passed 698 tests and 116 subtests.
+Module 05 / Task 01 implementation evidence: the browser adapter is now
+[the CDP adapter](BROWSER_ADAPTER.md) (real installed Chrome via CDP, port
+9223, separate Jarvis profile) — the Playwright managed-browser adapter it
+replaced was deleted in task-cdp-browser @ fc60ea8. The controlled-JavaScript
+capability ([CONTROLLED_JAVASCRIPT.md](CONTROLLED_JAVASCRIPT.md)) is SUPERSEDED:
+its acceptance evidence (698 tests, pinned IPv4/IPv6 connections, native
+network denial) was for the deleted Playwright design, not the CDP design.
 Follow-up: [browser routing and conversational context](BROWSER_ROUTING_CONTEXT.md)
-unifies legacy navigation, exact media selection and action-history explanations.
-The dedicated Playwright adapter supports a constrained static-page subset;
-broader capability and privacy acceptance remain unchecked. This does not
-claim existing Chrome profile support or consequential transaction support.
+unifies navigation, exact media selection and action-history explanations.
+Broader capability and privacy acceptance remain unchecked. This does not
+claim consequential transaction support.
 
 
 ## 06. Persistent Computer Context Engine
