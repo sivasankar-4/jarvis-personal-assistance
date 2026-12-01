@@ -76,16 +76,16 @@ class WindowsControlTests(unittest.TestCase):
         wait.assert_called_once_with("Notepad.exe", 5)
 
     def test_launch_verification_timeout_is_reported_without_claiming_confirmation(self):
-        app = jarvis_windows.AppInfo("Chrome", r"C:\Apps\Chrome.exe", "registry")
+        app = jarvis_windows.AppInfo("Notepad", r"C:\Apps\Notepad.exe", "registry")
         with patch("jarvis_windows.find_application", return_value=app), patch(
             "jarvis_windows.subprocess.Popen", return_value=MagicMock(pid=4321)
         ), patch(
             "jarvis_windows.wait_for_window",
             return_value=jarvis_windows.ToolResult(False, "Timed out.", {"found": False}),
         ), patch("jarvis_windows.audit_action"):
-            result = jarvis_windows.launch_application("chrome")
+            result = jarvis_windows.launch_application("notepad")
         self.assertTrue(result.ok)
-        self.assertEqual(result.message, "Launched Chrome but could not confirm a window.")
+        self.assertEqual(result.message, "Launched Notepad but could not confirm a window.")
         self.assertEqual(result.data, {"verified": False})
 
     def test_launch_verification_exception_is_safe(self):

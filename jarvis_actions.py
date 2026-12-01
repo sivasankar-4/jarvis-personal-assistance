@@ -72,7 +72,7 @@ def _open(args):
     """Route website open requests through the validated tool registry."""
     url = args[0] if isinstance(args, (list, tuple)) and args else str(args)
     result = jarvis_tools.execute_tool("open_website", {"url": url})
-    return result.ok
+    return result
 
 
 def send_whatsapp_message(contact_name, message="Hello from Jarvis"):
@@ -106,6 +106,15 @@ def try_action(q):
     q_clean = re.sub(r"^(?:(?:can|could|would|will)\s+you\s+|i\s+(?:need|want)\s+you\s+to\s+)", "", q_clean)
     q_clean = re.sub(r"^please\s+", "", q_clean).strip()
 
+    import jarvis_intents
+    if not jarvis_intents.meaningful(q_clean):
+        return None
+    if jarvis_intents.conversation(q_clean):
+        return jarvis_intents.conversation(q_clean)
+    semantic = jarvis_intents.youtube_intent(q_clean)
+    if semantic and semantic[0] in {"latest", "trending"}:
+        return jarvis_intents.route(q_clean, jarvis_tools.execute_tool)
+
     # Compound Command Handling: "Open [App] and [Action]"
     m = re.match(r"open\s+(.+?)\s+and\s+(.+)", q_clean)
     if m:
@@ -114,7 +123,9 @@ def try_action(q):
 
         # Handle Open App via validated tools
         if app_name in SITES:
-            _open([SITES[app_name]])
+            opened = _open([SITES[app_name]])
+            if not opened.ok:
+                return opened.message
         else:
             jarvis_tools.execute_tool("launch_application", {"name": app_name})
 
@@ -148,8 +159,7 @@ def try_action(q):
         return send_whatsapp_message(contact, msg)
 
     if q_clean in ("open whatsapp", "check whatsapp", "whatsapp"):
-        _open([SITES["whatsapp"]])
-        return "Opening WhatsApp."
+        return _open([SITES["whatsapp"]]).message
 
     # 3. Mail Briefing
     if any(k in q_clean for k in ("mail brief", "check mail", "read emails", "inbox summary", "unread emails")):
@@ -158,7 +168,7 @@ def try_action(q):
     # 4. YouTube Music / Search
     if "youtube" in q_clean:
         m = re.search(
-            r"\b(?:play|search|find)\s+(?:for\s+)?(.+?)"
+            r"\b(?:play|search|find)\s+(?:me\s+)?(?:for\s+)?(.+?)"
             r"(?:\s+on\s+youtube\b|\s+on\s+youtube$|$)",
             q_clean,
         )
@@ -173,11 +183,11 @@ def try_action(q):
 
             if query:
                 url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query)
-                _open([url])
-                return f"Searching YouTube for {query}."
+                return _open([url]).message
 
-        _open([SITES["youtube"]])
-        return "Opened YouTube."
+        if q_clean in {"youtube", "open youtube", "visit youtube"}:
+            return _open([SITES["youtube"]]).message
+        return "What would you like to do on YouTube?"
 
     # 5. Google / Web Search
     m = re.match(r"(?:search|google|look up|find information (?:about|on)|search the web for)(?: for)?\s+(.+)", q_clean)
@@ -185,8 +195,7 @@ def try_action(q):
         query = m.group(1).strip()
         if "youtube" not in q_clean:
             url = "https://www.google.com/search?q=" + urllib.parse.quote(query)
-            _open([url])
-            return f"Searching Google for {query}."
+            return _open([url]).message
 
     # 6. App Launch
     m = re.match(r"(?:open|launch|start|run|pull up|bring up|take me to)\s+(.+)", q_clean)
@@ -194,19 +203,7 @@ def try_action(q):
         name = m.group(1).strip()
 
         if name in SITES:
-            _open([SITES[name]])
-            site_names = {
-                "youtube": "YouTube",
-                "whatsapp": "WhatsApp",
-                "gmail": "Gmail",
-                "google": "Google",
-                "github": "GitHub",
-                "maps": "Google Maps",
-                "calendar": "Google Calendar",
-                "drive": "Google Drive",
-            }
-            display = site_names.get(name.lower(), name.capitalize())
-            return f"Opened {display}."
+            return _open([SITES[name]]).message
 
         result = jarvis_tools.execute_tool("launch_application", {"name": name})
         return result.message

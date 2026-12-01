@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "type": "command",
+        "matcher": "view",
+        "powershell": "& '.\\.venv\\Scripts\\python.exe' -I -S '.\\jarvis_agent_approvals.py' copilot",
+        "cwd": ".",
+        "timeoutSec": 55
+      }
+    ]
+  }
+}

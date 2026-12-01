@@ -7,7 +7,8 @@ to offline local processing if API rate limits or network issues occur.
 import os
 import time
 import re
-from openai import OpenAI
+import threading
+import jarvis_intents
 import jarvis_actions
 import jarvis_planner
 import jarvis_policy
@@ -20,16 +21,24 @@ from jarvis_memory import (
     MemoryValidationError,
     validate_content,
 )
+from jarvis_llm import LLMClient, get_client, ToolCall
+from jarvis_providers import get_provider_capabilities
+from jarvis_context import clear_stale_approvals_on_restart, resume_interrupted_tasks
+from jarvis_tasks import task_manager
 
 KEYFILE = os.path.expanduser("~/.openjarvis/free.key")
 MODELS = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
 
-_client = None
+_client: LLMClient | None = None
 _history = []
 _cooldown_until = 0.0
 _memory_store = MemoryStore()
 _pending_memory_operation = None
 MAX_HISTORY_MESSAGES = 12
+
+# Clear stale approvals and resume interrupted tasks on module load (process startup)
+clear_stale_approvals_on_restart()
+resume_interrupted_tasks(task_manager, {})
 
 SYSTEM_PROMPT = """You are Jarvis, a capable, practical personal AI assistant running on the user's Windows computer.
 
@@ -187,14 +196,16 @@ def _fallback_response(q):
     return response
 
 
-def _execute_tool_calls(tool_calls):
+def _execute_tool_calls(tool_calls: list[ToolCall]):
     """Execute only the registered, schema-validated desktop tools."""
     results = []
-    for tool_call in list(tool_calls)[:3]:
-        function = getattr(tool_call, "function", None)
-        name = getattr(function, "name", "")
-        arguments = getattr(function, "arguments", "")
-        result = jarvis_tools.execute_tool(name, arguments)
+    for tool_call in list(tool_calls)[:1]:
+        name = tool_call.name
+        arguments = tool_call.arguments
+        try:
+            result = jarvis_tools.execute_tool(name, arguments)
+        except Exception:
+            return "The action outcome is uncertain. I will not automatically repeat it."
         results.append(result.message)
     return " ".join(results) if results else None
 
@@ -203,31 +214,27 @@ class _ToolsUnavailableError(Exception):
     """A model's native-tools call failed; another model may still support tools."""
 
 
-def _request_with_tools(model, messages):
+def _request_with_tools(model: str, messages: list[dict]):
     """Use native tool calls when supported, then degrade to normal chat safely."""
-    if jarvis_policy.has_pending_approval():
-        response = _client.chat.completions.create(
-            model=model,
-            messages=messages,
-            max_tokens=350,
-            temperature=0.6,
-        )
-        return (response.choices[0].message.content or "").strip()
+    current = messages[-1].get("content", "") if messages else ""
+    explicit_action = re.match(r"^(?:(?:please|jarvis)[, ]+|(?:can|could|would|will) you )*(?:open|launch|start|search|find|play|show|read|write|type|click|scroll|select|switch|close|delete|move|copy|rename|create|save|run|send|press|take|adjust|list|observe|resume|cancel|stop|set|clear)\b", current, re.I)
+    capabilities = get_provider_capabilities()
+    if jarvis_policy.has_pending_approval() or not explicit_action or not capabilities.tool_calls:
+        response = _client.chat(messages, max_tokens=350, temperature=0.6)
+        return response.content or ""
 
     try:
-        response = _client.chat.completions.create(
-            model=model,
-            messages=messages,
+        response = _client.chat(
+            messages,
             tools=jarvis_tools.TOOL_SCHEMAS,
             tool_choice="auto",
             max_tokens=350,
             temperature=0.6,
         )
-        message = response.choices[0].message
-        tool_result = _execute_tool_calls(getattr(message, "tool_calls", None) or [])
+        tool_result = _execute_tool_calls(response.tool_calls or [])
         if tool_result:
             return tool_result
-        return (message.content or "").strip()
+        return response.content or ""
     except Exception as tool_error:
         _safe_diagnostic(f"Native tools unavailable for {model}; using chat", tool_error)
         if _is_rate_limited(tool_error):
@@ -245,15 +252,13 @@ _DEGRADED_SYSTEM_NOTICE = (
 )
 
 
-def _degraded_chat_response(messages):
+def _degraded_chat_response(messages: list[dict]):
     """Plain-chat answer used only after every model failed WITH tools."""
     degraded = list(messages) + [{"role": "system", "content": _DEGRADED_SYSTEM_NOTICE}]
     for model in MODELS:
         try:
-            response = _client.chat.completions.create(
-                model=model, messages=degraded, max_tokens=350, temperature=0.6,
-            )
-            text = (response.choices[0].message.content or "").strip()
+            response = _client.chat(degraded, max_tokens=350, temperature=0.6)
+            text = response.content or ""
             if text:
                 return text
         except Exception as e:
@@ -263,7 +268,54 @@ def _degraded_chat_response(messages):
     return None
 
 
+_LOOP_SYSTEM = (
+    "You are choosing the single next action for a desktop assistant pursuing a goal on the user's computer. "
+    "Reply with EXACTLY one JSON object and no other text, using one of these shapes: "
+    "{\"action\": \"click\", \"target\": \"<element description in words, never coordinates>\"}, "
+    "{\"action\": \"type\", \"text\": \"...\", \"window\": \"<app name>\"}, "
+    "{\"action\": \"key\", \"shortcut\": \"...\"}, "
+    "{\"action\": \"open\", \"kind\": \"app\" or \"website\", \"value\": \"...\"}, "
+    "{\"done\": true, \"evidence\": \"<one sentence>\"}, "
+    "{\"stuck\": \"<one sentence>\"}. "
+    "Strategy: if the goal needs an app or website that is not open yet, prefer the open action instead of clicking taskbar or desktop icons. "
+    "Read each step's evidence: if a step opened the wrong app or did not move toward the goal, do not repeat the same action; choose a different one."
+)
+
+
+def choose_loop_action(goal, observation, transcript):
+    """One plain-chat call returning the raw JSON action text, or None on failure."""
+    global _client
+    if time.time() < _cooldown_until:
+        return None
+    if _client is None:
+        try:
+            _client = get_client()
+        except Exception:
+            return None
+    lines = [f"Goal: {goal}"]
+    for step in transcript:
+        lines.append(f"Step {step['iteration']}: {step['action']} — {step['verification']} ({step['evidence']})")
+    lines.append(f"Current observation: {observation}")
+    messages = [
+        {"role": "system", "content": _LOOP_SYSTEM},
+        {"role": "user", "content": "\n".join(lines)},
+    ]
+    for model in MODELS:
+        try:
+            response = _client.chat(messages, max_tokens=200, temperature=0.2)
+            content = (response.content or "").strip()
+            if content:
+                return content
+        except Exception as exc:
+            if _is_rate_limited(exc):
+                _set_cooldown(_retry_after_seconds(exc))
+                return None
+            continue
+    return None
+
+
 def _get_api_key():
+    """Legacy key getter for backward compatibility."""
     if os.environ.get("GROQ_API_KEY"):
         return os.environ["GROQ_API_KEY"].strip()
     if os.path.exists(KEYFILE):
@@ -321,7 +373,17 @@ def _local_fallback(q):
     )
 
 
+_turn_lock = threading.RLock()
+
+
 def think(q):
+    if not jarvis_intents.meaningful(q):
+        return ""
+    with _turn_lock:
+        return _think_turn(q)
+
+
+def _think_turn(q):
     """
     Main entry point for queries. Tries local actions first, then cloud AI,
     with automatic fallback if rate limited.
@@ -329,19 +391,28 @@ def think(q):
     global _client, _history
 
     # Conversational approval gate for pending high-risk actions
-    if jarvis_policy.has_pending_approval():
-        pending = jarvis_policy.get_pending_approval()
+    pending = jarvis_policy.get_pending_approval()
+    if pending is None:
+        active_task = jarvis_tasks.task_manager.get_active_task()
+        if active_task and active_task.status == jarvis_tasks.TaskStatus.WAITING_FOR_APPROVAL:
+            # Expired/revoked approvals cannot leave an unresumable task blocking new work.
+            jarvis_tasks.task_manager.cancel_active_task()
+    if pending is not None:
         cleaned = " ".join(q.strip().split())
-        lowered = cleaned.lower().rstrip(".!?")
+        lowered = cleaned.lower().rstrip(".!")
         if jarvis_policy.is_approval_response(lowered, pending):
+            if not jarvis_policy.confirm_pending_approval(lowered, pending.request_id):
+                return "That approval expired or changed. Please request the action again."
             active_task = jarvis_tasks.task_manager.get_active_task()
             if active_task and active_task.status == jarvis_tasks.TaskStatus.WAITING_FOR_APPROVAL:
-                response = jarvis_tasks.task_manager.resume_active_task_with_approval()
-                jarvis_policy.clear_pending_approval()
+                with jarvis_policy.authorization_scope(pending.request_id):
+                    response = jarvis_tasks.task_manager.resume_active_task_with_approval()
+                jarvis_policy.clear_pending_approval(pending.request_id)
                 _record_turn(q, response)
                 return response
-            res = jarvis_tools.execute_tool(pending.tool_name, pending.arguments, approved=True)
-            jarvis_policy.clear_pending_approval()
+            with jarvis_policy.authorization_scope(pending.request_id):
+                res = jarvis_tools.execute_tool(pending.tool_name, pending.arguments, approved=True)
+            jarvis_policy.clear_pending_approval(pending.request_id)
             response = res.message
             _record_turn(q, response)
             return response
@@ -358,6 +429,19 @@ def think(q):
             response = f"I am waiting for your confirmation to {desc}. Please say 'yes' to proceed or 'no' to cancel."
             _record_turn(q, response)
             return response
+
+        # An unrelated request supersedes consent, including a paused task.
+        jarvis_policy.clear_pending_approval(pending.request_id)
+        active_task = jarvis_tasks.task_manager.get_active_task()
+        if active_task and active_task.status == jarvis_tasks.TaskStatus.WAITING_FOR_APPROVAL:
+            jarvis_tasks.task_manager.cancel_active_task()
+        if lowered.split() and lowered.split()[0].strip(",") in {"yes", "sure", "confirm", "approve", "proceed", "maybe", "yes?"}:
+            return "That confirmation was ambiguous. I cancelled the pending approval; please request the action again."
+
+    intent_response = jarvis_intents.route(q, jarvis_tools.execute_tool)
+    if intent_response is not None:
+        _record_turn(q, intent_response)
+        return intent_response
 
     memory_response = _handle_memory_command(q)
     if memory_response:
@@ -377,7 +461,14 @@ def think(q):
     if jarvis_tasks.is_multistep_objective(q):
         task = jarvis_tasks.create_task_from_objective(q)
         if task.status == jarvis_tasks.TaskStatus.FAILED:
-            response = task.outcome or task.error or "Could not create task plan."
+            import jarvis_loop
+
+            if jarvis_loop.should_attempt_loop(q):
+                report = jarvis_loop.run_gui_loop(q)
+                print(report)
+                response = jarvis_loop.spoken_summary(report)
+            else:
+                response = task.outcome or task.error or "Could not create task plan."
             _record_turn(q, response)
             return response
         if not jarvis_tasks.task_manager.set_active_task(task):
@@ -408,21 +499,27 @@ def think(q):
 
     if _client is None:
         try:
-            _client = OpenAI(api_key=key, base_url="https://api.groq.com/openai/v1")
+            _client = get_client()
         except Exception as exc:
             _safe_diagnostic("Could not initialize the AI provider", exc)
             return _fallback_response(q)
 
     context = _relevant_memory_context(q)
     system_prompt = SYSTEM_PROMPT if not context else SYSTEM_PROMPT + "\n" + context
+    browser_context = jarvis_tools.jarvis_browser.conversation_context()
+    if browser_context:
+        system_prompt += "\n" + browser_context
     msgs = [{"role": "system", "content": system_prompt}] + _history[-6:] + [{"role": "user", "content": q}]
 
     tools_unavailable = False
+    # MODELS iteration kept for compatibility with rate-limit fallback logic
     for model in MODELS:
         try:
-            answer = _request_with_tools(model, msgs)
+            answer = _request_with_tools(None, msgs)
             if not answer:
                 raise ValueError("Empty model response")
+            if jarvis_intents.unsolicited_signoff(q, answer):
+                answer = "I didn't understand that. Could you repeat it?"
             _record_turn(q, answer)
             return answer
         except Exception as e:
@@ -440,6 +537,8 @@ def think(q):
     if tools_unavailable:
         degraded = _degraded_chat_response(msgs)
         if degraded:
+            if jarvis_intents.unsolicited_signoff(q, degraded):
+                degraded = "I didn't understand that. Could you repeat it?"
             _record_turn(q, degraded)
             return degraded
     return _fallback_response(q)

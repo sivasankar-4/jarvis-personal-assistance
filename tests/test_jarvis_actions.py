@@ -15,9 +15,9 @@ class NaturalActionRoutingTests(unittest.TestCase):
         mock_tool.assert_called_once_with("launch_application", {"name": "vscode"})
 
     def test_natural_web_lookup_opens_search_without_claiming_results(self):
-        with patch("jarvis_actions._open", return_value=True) as open_site:
+        with patch("jarvis_actions._open", return_value=jarvis_windows.ToolResult(False, "Approval required.")) as open_site:
             reply = jarvis_actions.try_action("Would you look up Python dataclasses?")
-        self.assertEqual(reply, "Searching Google for python dataclasses.")
+        self.assertEqual(reply, "Approval required.")
         self.assertIn("python%20dataclasses", open_site.call_args.args[0][0])
 
     def test_youtube_sequence_is_a_search_tool_not_an_app_name(self):

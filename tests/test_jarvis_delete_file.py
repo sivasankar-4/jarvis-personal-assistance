@@ -178,7 +178,11 @@ class DeleteFileTests(unittest.TestCase):
             with patch("jarvis_windows.audit_action"), \
                  patch("jarvis_windows._is_windows", return_value=True), \
                  patch("jarvis_windows._send_to_recycle_bin", side_effect=self._remove):
-                result = jarvis_tools.execute_tool("delete_file", {"path": str(target)}, approved=True)
+                jarvis_tools.execute_tool("delete_file", {"path": str(target)})
+                pending = jarvis_policy.get_pending_approval()
+                self.assertTrue(jarvis_policy.confirm_pending_approval("yes", pending.request_id))
+                with jarvis_policy.authorization_scope(pending.request_id):
+                    result = jarvis_tools.execute_tool("delete_file", {"path": str(target)}, approved=True)
             self.assertTrue(result.ok)
             self.assertFalse(target.exists())
 

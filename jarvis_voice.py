@@ -19,6 +19,8 @@ Microphone ownership model (single consumer at a time):
 
 import atexit
 import logging
+import math
+import struct
 import os
 import queue
 import re
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 
 import speech_recognition as sr
 import jarvis_brain
@@ -56,7 +59,7 @@ def _diag(msg: str) -> None:
 
 LISTEN_TIMEOUT = float(os.environ.get("JARVIS_LISTEN_TIMEOUT", "15"))
 PHRASE_TIME_LIMIT = float(os.environ.get("JARVIS_PHRASE_TIME_LIMIT", "25"))
-PAUSE_THRESHOLD = float(os.environ.get("JARVIS_PAUSE_THRESHOLD", "1.6"))
+PAUSE_THRESHOLD = float(os.environ.get("JARVIS_PAUSE_THRESHOLD", "0.8"))
 NON_SPEAKING_DURATION = float(os.environ.get("JARVIS_NON_SPEAKING_DURATION", "0.6"))
 CALIBRATE_DURATION = float(os.environ.get("JARVIS_CALIBRATE_DURATION", "1.0"))
 MAX_RECOGNITION_ATTEMPTS = int(os.environ.get("JARVIS_MAX_RECOGNITION_ATTEMPTS", "3"))
@@ -99,6 +102,11 @@ _STOP_VARIATION_PATTERNS = re.compile(
     r"^(?:(?:hey|ok|okay)\s+)?jarvis\s+(?:please\s+)?(?:top|stopp|stope)(?:\s+please)?$",
     re.IGNORECASE,
 )
+
+# Whole-word tokens that signal stop intent when they survive inside a
+# longer, messily-endpointed transcript (see the token scan in
+# classify_interruption).
+_STOP_TOKENS = frozenset({"stop", "cancel", "halt", "silence"})
 
 # Common conversational fillers, short question words, and pleasantries that should NOT interrupt TTS
 _IGNORED_FILLERS = {
@@ -187,6 +195,17 @@ def classify_interruption(transcript: str) -> tuple[str, str | None]:
     if had_wake_word and len(cmd.split()) >= 2:
         return INTERRUPT_COMMAND, command_from_transcript(cleaned)
 
+    # 5. Stop-token scan: real barge-in transcripts are merged by endpointing
+    # into messy multi-word strings ("make a stop stop"), which defeats the
+    # fully-anchored patterns above. A whole-word stop token repeated, or a
+    # single one inside a short utterance, is unambiguous stop intent.
+    # Whole-word only: "stopwatch"/"stopped" never match. This step runs
+    # after the command check, so it can only convert today's IGNOREs.
+    tokens = norm.split()
+    stop_hits = sum(1 for token in tokens if token in _STOP_TOKENS)
+    if stop_hits >= 2 or (stop_hits == 1 and len(tokens) <= 4):
+        return INTERRUPT_STOP, None
+
     # 5. Default: Unrelated speech, ambient fragments, or short noise -> IGNORE
     return INTERRUPT_IGNORE, None
 
@@ -232,9 +251,111 @@ def command_from_transcript(transcript):
     return " ".join(without_wake.split()).strip(" ,")
 
 
-def transcribe_audio(recognizer, audio):
-    text = recognizer.recognize_google(audio)
+def _approval_words(transcript):
+    text = _WAKE_WORD_STRIP.sub("", str(transcript).strip())
+    return " ".join(re.findall(r"[\w']+", text.casefold()))
+
+
+def _approval_guidance(transcript):
+    words = _approval_words(transcript)
+    if words == "claude cord":
+        return "Did you mean Claude Code? For hands-free project file reads, say allow unattended project reads."
+    if words in {"enable agent approvals", "disable agent approvals", "allow unattended project reads"}:
+        return "Say that command when Jarvis is listening at the microphone to change agent approvals."
+    if (re.fullmatch(r"(?:please )?(?:handle|approve|allow|enable) (?:all )?unattended projects?(?: yes)?", words)
+            or re.search(r"\b(?:click|press) (?:on )?(?:the )?allow(?: once| button)?\b", words)
+            or ("notification" in words and re.search(r"\bpermissions?\b", words))):
+        return ("I can approve supported project file reads from Claude Code and Copilot for thirty minutes. "
+                "Say allow unattended project reads to turn that on. Other desktop permission prompts need your review.")
+    return None
+
+
+_groq_stt_client = None
+
+
+def _stt_model() -> str:
+    return os.environ.get("JARVIS_STT_MODEL", "").strip() or "whisper-large-v3-turbo"
+
+
+def _stt_client():
+    global _groq_stt_client
+    api_key = _tts_api_key()
+    if not api_key:
+        return None
+    if _groq_stt_client is None:
+        try:
+            from openai import OpenAI
+
+            _groq_stt_client = OpenAI(
+                api_key=api_key,
+                base_url="https://api.groq.com/openai/v1",
+                timeout=10.0,
+            )
+        except Exception:
+            return None
+    return _groq_stt_client
+
+
+def _transcribe_with_whisper(audio):
+    """Return the Whisper transcript for the captured audio.
+
+    Returns None when the Whisper engine is unavailable (no key or no
+    client) so the caller can fall back; an empty string is a real
+    result (nothing intelligible was heard). API errors raise.
+    """
+    client = _stt_client()
+    if client is None:
+        return None
+    result = client.audio.transcriptions.create(
+        model=_stt_model(),
+        file=("command.wav", audio.get_wav_data()),
+        language="en",
+        response_format="verbose_json",
+    )
+    text = result if isinstance(result, str) else getattr(result, "text", "")
+    for segment in getattr(result, "segments", None) or []:
+        get = segment.get if isinstance(segment, dict) else lambda k, d=None: getattr(segment, k, d)
+        if get("no_speech_prob", 0) > 0.6 or get("avg_logprob", 0) < -1:
+            return ""
     return (text or "").strip()
+
+
+def _has_voice_request(text):
+    import jarvis_intents
+    return jarvis_intents.meaningful(text) and not re.fullmatch(r"\s*h?m{2,}[.!?,\s]*", text, re.I)
+
+
+def transcribe_audio(recognizer, audio):
+    try:
+        text = _transcribe_with_whisper(audio)
+    except Exception:
+        text = None
+    if text is None:
+        _diag("[STT]: whisper unavailable or failed; falling back to Google")
+        fallback = recognizer.recognize_google(audio, show_all=True)
+        text = _google_text(fallback)
+    if not _has_voice_request(text):
+        return ""
+    text = RecognizedText(text.strip())
+    import hashlib
+    raw = audio.get_wav_data() if hasattr(audio, "get_wav_data") else None
+    if isinstance(raw, bytes):
+        text.utterance_id = hashlib.sha256(raw).hexdigest()
+    return text
+
+
+class RecognizedText(str):
+    """Text-compatible transport carrying capture identity, never earlier intent."""
+    utterance_id = None
+
+
+def _google_text(result):
+    if isinstance(result, dict):
+        alternatives = result.get("alternative", [])
+        best = alternatives[0] if alternatives else {}
+        confidence = best.get("confidence", 1)
+        return best.get("transcript", "") if isinstance(confidence, (int, float)) and 0.6 <= confidence <= 1 else ""
+    return result if isinstance(result, str) else ""
 
 
 def _microphone_label(mic):
@@ -560,22 +681,20 @@ def _new_tts_engine():
         pass
 
     try:
-        def _on_word(name, location, length):
-            if _stop_event.is_set():
+        # The engine owns its callbacks. A strong reference back to the
+        # engine would keep it and its COM driver alive after worker teardown.
+        engine_ref = weakref.ref(engine)
+
+        def stop_if_requested(**event):
+            current = engine_ref()
+            if current is not None and _stop_event.is_set():
                 try:
-                    engine.stop()
+                    current.stop()
                 except Exception:
                     pass
 
-        def _on_utterance(name):
-            if _stop_event.is_set():
-                try:
-                    engine.stop()
-                except Exception:
-                    pass
-
-        engine.connect("started-word", _on_word)
-        engine.connect("started-utterance", _on_utterance)
+        engine.connect("started-word", stop_if_requested)
+        engine.connect("started-utterance", stop_if_requested)
     except Exception:
         pass
 
@@ -728,7 +847,11 @@ def _response_bytes(response) -> bytes:
     return bytes(response)
 
 
+_stop_epoch = 0
+
+
 def _speak_with_orpheus(text: str) -> bool:
+    epoch = _stop_epoch
     client = _tts_client()
     if client is None:
         return False
@@ -742,6 +865,8 @@ def _speak_with_orpheus(text: str) -> bool:
                 input=chunk,
                 response_format="wav",
             )
+            if epoch != _stop_epoch or _stop_event.is_set():
+                return True
             _play_wav(_response_bytes(response))
         except Exception:
             return False
@@ -756,6 +881,8 @@ def request_tts_stop():
     Safe to call from any thread even if no TTS is active.
     Pending approval state is NOT touched.
     """
+    global _stop_epoch
+    _stop_epoch += 1
     _stop_event.set()
     _purge_playback()
 
@@ -802,6 +929,7 @@ def _run_tts_background(text: str) -> None:
     thread exits cleanly.
     """
     global _tts_lock, _orpheus_cooldown_until
+    epoch = _stop_epoch
     if sys.platform == "darwin":
         proc = subprocess.Popen(["say", "-v", "Samantha", text])
         # Poll so the stop event can terminate the subprocess.
@@ -821,6 +949,8 @@ def _run_tts_background(text: str) -> None:
             _orpheus_cooldown_until = time.time() + 300
             print("[TTS]: natural voice unavailable; using the local voice.")
 
+        if epoch != _stop_epoch or _stop_event.is_set():
+            return
         try:
             _dispatch_pyttsx3(text)
         except Exception as exc:
@@ -835,8 +965,9 @@ def _run_tts_background(text: str) -> None:
                 )
                 _discard_tts_engine()
     finally:
-        _tts_lock = False
-        if sys.platform != "darwin":
+        if epoch == _stop_epoch:
+            _tts_lock = False
+        if epoch == _stop_epoch and sys.platform != "darwin":
             _discard_tts_engine()
 
 
@@ -869,6 +1000,8 @@ def speak(text):
         _tts_thread = t
         t.start()
         t.join(timeout=10.0)
+        if t.is_alive():
+            request_tts_stop()
 
         _diag(f"[Session {sid}]: TTS worker terminated")
         _tts_thread = None
@@ -883,6 +1016,65 @@ def speak(text):
 # ---------------------------------------------------------------------------
 # Interruptible speak used exclusively by listen_loop
 # ---------------------------------------------------------------------------
+
+def _calculate_rms(buffer, sample_width: int = 2) -> int:
+    """Calculate Root Mean Square (RMS) energy of an audio buffer."""
+    if not isinstance(buffer, (bytes, bytearray)) or len(buffer) == 0:
+        return 0
+    try:
+        import audioop
+        return audioop.rms(buffer, sample_width)
+    except Exception:
+        pass
+    if sample_width == 2:
+        num_samples = len(buffer) // 2
+        if num_samples == 0:
+            return 0
+        samples = struct.unpack(f"<{num_samples}h", buffer[:num_samples * 2])
+        sum_sq = sum(s * s for s in samples)
+        return int(math.sqrt(sum_sq / num_samples))
+    elif sample_width == 1:
+        num_samples = len(buffer)
+        if num_samples == 0:
+            return 0
+        sum_sq = sum((b - 128) * (b - 128) for b in buffer)
+        return int(math.sqrt(sum_sq / num_samples))
+    elif sample_width == 4:
+        num_samples = len(buffer) // 4
+        if num_samples == 0:
+            return 0
+        samples = struct.unpack(f"<{num_samples}i", buffer[:num_samples * 4])
+        sum_sq = sum(s * s for s in samples)
+        return int(math.sqrt(sum_sq / num_samples))
+    return 0
+
+
+class _EnergyTrackingStream:
+    """Pass-through wrapper around a PyAudio stream that records peak RMS energy."""
+
+    def __init__(self, stream, sample_width: int = 2):
+        self._stream = stream
+        self._sample_width = sample_width if isinstance(sample_width, int) and sample_width > 0 else 2
+        self.peak_energy = 0
+
+    def reset_peak(self) -> None:
+        self.peak_energy = 0
+
+    def read(self, *args, **kwargs):
+        data = self._stream.read(*args, **kwargs)
+        if data:
+            energy = _calculate_rms(data, self._sample_width)
+            if energy > self.peak_energy:
+                self.peak_energy = energy
+        return data
+
+    def close(self):
+        if hasattr(self._stream, "close"):
+            return self._stream.close()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
 
 def _listen_for_interrupt(interrupt_mic, session_id=None):
     """
@@ -908,22 +1100,41 @@ def _listen_for_interrupt(interrupt_mic, session_id=None):
 
     sid_prefix = f"[Session {session_id}]: " if session_id else "[Interrupt]: "
     _diag(f"{sid_prefix}Interrupt listener started")
+    rate = getattr(interrupt_mic, "SAMPLE_RATE", "unknown")
+    width = getattr(interrupt_mic, "SAMPLE_WIDTH", "unknown")
+    chunk = getattr(interrupt_mic, "CHUNK", "unknown")
+    _diag(f"{sid_prefix}Interrupt stream: rate={rate} width={width} chunk={chunk}")
     try:
         while is_tts_active() and not _stop_event.is_set():
+            peak_energy = 0
+            outcome = "error"
             try:
-                with interrupt_mic as source:
-                    try:
-                        audio = poll_recognizer.listen(
-                            source,
-                            timeout=INTERRUPT_POLL_TIMEOUT,
-                            phrase_time_limit=5.0,
-                        )
-                    except sr.WaitTimeoutError:
-                        # No speech in this window; TTS may still be running.
-                        continue
+                try:
+                    with interrupt_mic as source:
+                        src_width = getattr(source, "SAMPLE_WIDTH", 2)
+                        tracker = _EnergyTrackingStream(source.stream, sample_width=src_width)
+                        source.stream = tracker
+                        try:
+                            audio = poll_recognizer.listen(
+                                source,
+                                timeout=INTERRUPT_POLL_TIMEOUT,
+                                phrase_time_limit=5.0,
+                            )
+                            outcome = "phrase"
+                        except sr.WaitTimeoutError:
+                            outcome = "timeout"
+                            audio = None
+                        finally:
+                            peak_energy = tracker.peak_energy
+                finally:
+                    _diag(f"{sid_prefix}Interrupt cycle: peak_energy={peak_energy} outcome={outcome}")
+
+                if outcome == "timeout":
+                    continue
+
                 _diag(f"{sid_prefix}Microphone stream released")
                 try:
-                    heard = (poll_recognizer.recognize_google(audio) or "").strip()
+                    heard = _google_text(poll_recognizer.recognize_google(audio, show_all=True)).strip()
                 except (sr.UnknownValueError, sr.RequestError, OSError):
                     continue
                 if not heard:
@@ -1052,7 +1263,25 @@ def speak_interruptible(text, *args, interrupt_mic=None, **kwargs):
         return captured_cmd
 
 
-def handle_recognized_text(transcript, think_fn=None, speak_fn=None):
+_input_lock = threading.RLock()
+_recognized_ids = set()
+
+
+def handle_recognized_text(transcript, think_fn=None, speak_fn=None, *, utterance_id=None, confidence=None):
+    if not _has_voice_request(transcript):
+        return ""
+    if confidence is not None and (not isinstance(confidence, (int, float)) or not 0.6 <= confidence <= 1):
+        return ""
+    with _input_lock:
+        utterance_id = utterance_id or getattr(transcript, "utterance_id", None)
+        if utterance_id is not None:
+            if utterance_id in _recognized_ids:
+                return ""
+            _recognized_ids.add(utterance_id)
+        return _handle_recognized_text(transcript, think_fn, speak_fn)
+
+
+def _handle_recognized_text(transcript, think_fn=None, speak_fn=None):
     """Print the full transcript, then route the wake-word-stripped command."""
     think_fn = jarvis_brain.think if think_fn is None else think_fn
     speak_fn = speak if speak_fn is None else speak_fn
@@ -1063,8 +1292,9 @@ def handle_recognized_text(transcript, think_fn=None, speak_fn=None):
         speak_fn("Yes sir, I'm listening.")
         return "wake"
 
-    response = think_fn(command)
-    speak_fn(response)
+    response = _approval_guidance(transcript) or think_fn(command)
+    if response:
+        speak_fn(response)
     return response
 
 
@@ -1093,10 +1323,12 @@ def listen_loop():
 
     print("\n" + "=" * 50)
     print("  JARVIS AI ASSISTANT IS ACTIVE AND LISTENING")
+    print(f"  Voice runtime: {os.path.abspath(__file__)}")
     print(f"  Listen timeout: {LISTEN_TIMEOUT:.0f}s | Phrase limit: {PHRASE_TIME_LIMIT:.0f}s")
     print(f"  Pause threshold: {PAUSE_THRESHOLD:.1f}s | Google timeout: {RECOGNITION_NETWORK_TIMEOUT:.0f}s")
     print("  Say commands like:")
     print("    - 'Jarvis, open VS Code'")
+    print("    - 'Allow unattended project reads'")
     print("    - 'Play lofi on YouTube'")
     print("    - 'Stock market update' / 'Analyze Nifty'")
     print("    - 'Send WhatsApp message'")
@@ -1120,13 +1352,18 @@ def listen_loop():
         """Speak via the interrupt-aware path; recurse if a follow-up is captured."""
         interrupted_with = speak_interruptible(text, interrupt_mic)
         if interrupted_with:
-            follow_up_response = jarvis_brain.think(interrupted_with)
-            _interruptible_speak(follow_up_response)
+            handle_recognized_text(interrupted_with, speak_fn=_interruptible_speak)
 
+    speak("Hi boss, welcome back. Jarvis is online and ready to assist you.")
     print("Listening...", flush=True)
     idle_cycles = 0
+    agent_session = None
     while True:
         try:
+            if agent_session:
+                prompt = agent_session.prompt()
+                if prompt:
+                    speak(prompt)
             _diag("[Voice]: Normal listening resumed")
             status, transcript = capture_command(recognizer, mic)
             if status == CAPTURE_IDLE:
@@ -1147,6 +1384,33 @@ def listen_loop():
                 continue
 
             idle_cycles = 0
+            # Permission mode is controlled only from the microphone loop.
+            # Agent prompts, model replies and TTS interruptions cannot enable it.
+            instruction = command_from_transcript(transcript).casefold().strip(" .!?")
+            mode_command = _WAKE_WORD_STRIP.sub("", str(transcript).strip()).casefold().strip(" .!?")
+            unattended = mode_command == "allow unattended project reads"
+            if unattended or mode_command in {"enable agent approvals", "disable agent approvals"}:
+                if agent_session:
+                    agent_session.close()
+                    agent_session = None
+                if unattended or mode_command.startswith("enable"):
+                    from jarvis_agent_approvals import Session
+                    agent_session = Session(unattended_project_reads=unattended)
+                    if unattended:
+                        speak("For thirty minutes, agents connected to Jarvis can read the project README, supported Jarvis source files and project documentation without asking. Say disable agent approvals to stop.")
+                    else:
+                        speak("Agent approvals are on for thirty minutes in this project. I can allow reads of the README and product contract. I will ask about other supported source and documentation reads.")
+                else:
+                    speak("Agent approvals are off.")
+                continue
+            if agent_session:
+                answer = agent_session.answer(instruction)
+                if answer:
+                    speak(answer)
+                    continue
+            if instruction.startswith("allow ") and any(ch.isdigit() for ch in instruction):
+                speak("There is no matching agent request.")
+                continue
             handle_recognized_text(transcript, speak_fn=_interruptible_speak)
             print("\nListening...", flush=True)
         except KeyboardInterrupt:
@@ -1156,6 +1420,9 @@ def listen_loop():
             print(f"\n[Notice]: {e}")
             time.sleep(0.5)
             print("Listening...", flush=True)
+
+    if agent_session:
+        agent_session.close()
 
 
 if __name__ == "__main__":

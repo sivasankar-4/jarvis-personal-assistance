@@ -47,3 +47,7 @@ Desktop.ini
 # Jupyter
 .ipynb_checkpoints/
 screenshots/
+
+# Probe scratch files — never committed
+probe_*
+*-PROBE.txt

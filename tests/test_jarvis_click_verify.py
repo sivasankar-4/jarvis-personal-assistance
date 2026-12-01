@@ -120,15 +120,15 @@ class ClickVerifyTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("Pillow", result.message)
 
-    def test_policy_moderate_and_dispatch(self):
+    def test_mechanical_risk_cannot_bypass_semantic_authorization(self):
         self.assertEqual(jarvis_policy.classify_risk("click_and_verify"), jarvis_policy.RiskLevel.MODERATE)
-        with patch("jarvis_windows.audit_action"), \
+        with patch("jarvis_windows.audit_action"), patch("jarvis_uia.prepare_interaction", side_effect=ValueError("unverified target")), \
              patch("jarvis_windows.click_and_verify", return_value=jarvis_windows.ToolResult(True, "stub")) as click:
             result = jarvis_tools.execute_tool(
                 "click_and_verify", {"x": 1, "y": 2, "button": "left", "clicks": 1}
             )
-        self.assertTrue(result.ok)
-        click.assert_called_once_with(x=1, y=2, button="left", clicks=1)
+        self.assertFalse(result.ok)
+        click.assert_not_called()
 
 
 if __name__ == "__main__":

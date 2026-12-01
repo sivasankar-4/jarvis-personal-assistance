@@ -9,6 +9,13 @@ from __future__ import annotations
 
 import re
 import time
+import os
+import math
+import uuid
+import threading
+from copy import deepcopy
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -35,10 +42,16 @@ class PendingApproval:
     arguments: dict
     created_at: float
     description: str = ""
+    request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    context: dict = field(default_factory=dict)
+    expires_at: float = 0.0
+    confirmed: bool = False
 
 
 # Low-risk tools: autonomous execution allowed
 _LOW_RISK_TOOLS = {
+    "browser_observe",
+    "browser_control",
     "launch_application",
     "open_path",
     "open_website",
@@ -58,6 +71,7 @@ _LOW_RISK_TOOLS = {
 
 # Moderate-risk tools: autonomous execution with strict target validation safeguards
 _MODERATE_RISK_TOOLS = {
+    "play_youtube",
     "write_clipboard",
     "read_clipboard",
     "read_file",
@@ -77,6 +91,7 @@ _MODERATE_RISK_TOOLS = {
 
 # High-risk tools: explicit user approval strictly required before execution
 _HIGH_RISK_TOOLS = {
+    "browser_action",
     "close_application",
     "send_email",
     "send_message",
@@ -99,6 +114,70 @@ _DESTRUCTIVE_SHORTCUTS = {
 }
 
 _pending_approval: PendingApproval | None = None
+_approval_lock = threading.RLock()
+_execution_scope = ContextVar("jarvis_execution_scope", default="direct")
+_authorization_id = ContextVar("jarvis_authorization_id", default=None)
+
+
+def interaction_operation(label):
+    """UI labels describe a requested effect, NEVER grant user authorization.
+
+    Unknown/compound labels have no generic safe interpretation. Adapters must
+    reject them rather than guessing from a substring or model risk assertion.
+    """
+    label = " ".join((label or "").casefold().split()).strip("&")
+    operations = {
+        "send": "send_message", "send message": "send_message", "send email": "send_message",
+        "buy": "purchase", "buy now": "purchase", "purchase": "purchase",
+        "place order": "purchase", "pay": "purchase",
+        "submit": "submit_form", "submit form": "submit_form",
+        "upload": "upload", "upload file": "upload",
+        "share": "share", "share file": "share",
+        "delete": "delete", "delete file": "delete", "remove": "delete",
+        "publish": "publish", "save": "save", "save changes": "save",
+        "install": "install", "allow": "grant_permission", "authorize": "grant_permission",
+        "cancel": "dismiss", "back": "navigate", "search": "search",
+        "play": "play", "pause": "pause",
+    }
+    return operations.get(label)
+
+
+@contextmanager
+def authorization_scope(request_id):
+    """Bind one trusted confirmation dispatch to its original request identity."""
+    token = _authorization_id.set(request_id)
+    try:
+        yield
+    finally:
+        _authorization_id.reset(token)
+
+
+@contextmanager
+def execution_scope(scope):
+    token = _execution_scope.set(scope)
+    try:
+        yield
+    finally:
+        _execution_scope.reset(token)
+
+
+def execution_context():
+    return {"scope": _execution_scope.get()}
+
+
+def _approval_ttl():
+    try:
+        value = float(os.environ.get("JARVIS_APPROVAL_TTL_SECONDS", "60"))
+        return value if math.isfinite(value) and value > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _current_pending():
+    global _pending_approval
+    if _pending_approval and time.monotonic() >= _pending_approval.expires_at:
+        _pending_approval = None
+    return _pending_approval
 
 
 def classify_risk(tool_name: str, arguments: dict | None = None) -> RiskLevel:
@@ -126,104 +205,84 @@ def classify_risk(tool_name: str, arguments: dict | None = None) -> RiskLevel:
     return RiskLevel.HIGH
 
 
-def set_pending_approval(tool_name: str, arguments: dict, description: str = "") -> bool:
-    """Register a pending action requiring user confirmation.
-    
-    A new request cannot silently replace an existing pending approval.
-    """
+def set_pending_approval(tool_name: str, arguments: dict, description: str = "", *, context=None) -> bool:
+    """Request confirmation, replacing obsolete requests without carrying consent."""
     global _pending_approval
-    if _pending_approval is not None:
-        if _pending_approval.tool_name != tool_name or _pending_approval.arguments != arguments:
+    context = execution_context() if context is None else context
+    with _approval_lock:
+        pending = _current_pending()
+        if pending and (pending.tool_name, pending.arguments, pending.context) == (tool_name, arguments, context):
+            return True  # Repetition cannot extend the original deadline.
+        _pending_approval = None
+        ttl = _approval_ttl()
+        if not ttl:
             return False
-    _pending_approval = PendingApproval(
-        tool_name=tool_name,
-        arguments=dict(arguments),
-        created_at=time.time(),
-        description=description,
-    )
-    return True
+        now = time.monotonic()
+        _pending_approval = PendingApproval(
+            tool_name, deepcopy(arguments), now, description,
+            context=deepcopy(context), expires_at=now + ttl,
+        )
+        return True
 
 
 def get_pending_approval() -> PendingApproval | None:
-    """Retrieve the currently pending action, if any."""
-    return _pending_approval
+    with _approval_lock:
+        return deepcopy(_current_pending())
 
 
-def clear_pending_approval() -> None:
-    """Clear any pending action."""
+def clear_pending_approval(request_id=None) -> None:
+    """Optional identity prevents cleanup of a newly requested next step."""
     global _pending_approval
-    _pending_approval = None
+    with _approval_lock:
+        if request_id is None or (_pending_approval and _pending_approval.request_id == request_id):
+            _pending_approval = None
 
 
 def has_pending_approval() -> bool:
-    """Check if an action is awaiting confirmation."""
-    return _pending_approval is not None
+    return get_pending_approval() is not None
 
 
-def consume_approval(tool_name: str, arguments: dict) -> bool:
-    """Consume approval if and only if the exact tool and arguments match.
-    
-    Any mismatch or alteration invalidates the pending approval.
-    Pending approval is consumed at most once.
-    """
-    global _pending_approval
-    if _pending_approval is None:
-        return False
-    if _pending_approval.tool_name == tool_name and _pending_approval.arguments == arguments:
-        _pending_approval = None
+def confirm_pending_approval(text: str, request_id: str) -> bool:
+    """Trusted user-input path only; never expose this as a model tool."""
+    with _approval_lock:
+        pending = _current_pending()
+        if not pending or pending.request_id != request_id:
+            return False
+        if not is_approval_response(text, pending):
+            return False
+        pending.confirmed = True
         return True
-    _pending_approval = None
-    return False
+
+
+def consume_approval(tool_name: str, arguments: dict, *, context=None) -> bool:
+    """Atomically consume confirmed exact authorization; failures invalidate it."""
+    global _pending_approval
+    context = execution_context() if context is None else context
+    with _approval_lock:
+        pending = _current_pending()
+        _pending_approval = None
+        return bool(pending and pending.confirmed and
+                    pending.request_id == _authorization_id.get() and
+                    pending.tool_name == tool_name and
+                    pending.arguments == arguments and pending.context == context)
 
 
 def is_approval_response(text: str, pending: PendingApproval | None = None) -> bool:
-    """Check if the user response explicitly confirms the pending action.
-    
-    Unambiguous affirmative responses ('yes', 'yes proceed', 'yes close it',
-    'confirm', 'yes close the Notepad application') authorize execution.
-    Conversational enthusiasm or ambiguous replies return False.
-    """
-    cleaned = re.sub(r"[^a-z0-9\s]+", " ", (text or "").lower()).strip()
-    words = cleaned.split()
-    if not words:
+    """Accept a closed grammar, never prefix/keyword-overlap consent."""
+    cleaned = " ".join((text or "").lower().strip().split())
+    if "?" in cleaned:
         return False
-
-    # Negative or cancellation tokens reject immediately
-    negative_words = {"no", "not", "cancel", "stop", "abort", "never", "dont"}
-    if any(w in words for w in negative_words):
-        return False
-    if "don" in words and "t" in words:
-        return False
-
-    # Standalone action phrases that mean "do it"
-    if cleaned in {"do it", "go ahead", "yes do it", "sure do it", "confirm it"}:
-        return True
-
-    # Check for approval prefix
-    first_word = words[0]
-    if first_word in {"yes", "yep", "yeah", "confirm", "proceed", "approve", "approved", "sure"}:
-        if len(words) <= 3:
-            enthusiasm_words = {"awesome", "great", "cool", "wonderful", "interesting", "amazing", "good"}
-            if any(w in words for w in enthusiasm_words):
-                return False
-            return True
-
-        # Multi-word response starting with yes/confirm (e.g. "yes close the Notepad application", "yes close it")
-        if pending is not None:
-            pending_terms = set(
-                re.sub(
-                    r"[^a-z0-9\s]+",
-                    " ",
-                    f"{pending.tool_name} {pending.description} " + " ".join(str(v) for v in pending.arguments.values()),
-                ).lower().split()
-            )
-            user_action_words = set(words[1:])
-            referential_words = {"it", "that", "this", "app", "application", "window", "task", "close", "please"}
-            if user_action_words.intersection(pending_terms) or user_action_words.intersection(referential_words):
-                return True
-        else:
-            return True
-
+    cleaned = cleaned.rstrip(".! ").replace(",", "")
+    if cleaned in {"yes", "yep", "yeah", "confirm", "proceed", "approve",
+                   "yes please", "yes proceed", "yes do it", "do it", "go ahead",
+                   "yes go ahead", "confirm it", "yes close it"}:
+        return cleaned != "yes close it" or bool(pending and pending.tool_name == "close_application")
+    if pending and pending.tool_name == "close_application":
+        name = str(pending.arguments.get("name", "")).lower().strip()
+        return bool(name) and cleaned in {
+            f"yes close {name}", f"yes close the {name} application",
+            f"yes close {name} application",
+        }
     return False
 
 
@@ -242,27 +301,13 @@ def is_rejection_response(text: str) -> bool:
 
 
 def is_repeating_pending_action(text: str, pending: PendingApproval | None) -> bool:
-    """Check if the user is repeating the pending action description rather than saying yes or no."""
-    if not pending or not text:
+    if not pending:
         return False
-    cleaned = re.sub(r"[^a-z0-9\s]+", " ", text.lower()).strip()
-    words = set(cleaned.split())
-    if not words:
-        return False
-    # If the user utterance is an affirmative or rejection, it's not a mere repetition
-    if is_approval_response(text, pending) or is_rejection_response(text):
-        return False
-
-    pending_terms = set(
-        re.sub(
-            r"[^a-z0-9\s]+",
-            " ",
-            f"{pending.tool_name} {pending.description} " + " ".join(str(v) for v in pending.arguments.values()),
-        ).lower().split()
-    )
-    meaningful = {w for w in pending_terms if w not in {"execute", "tool", "the"}}
-    overlap = words.intersection(meaningful)
-    return len(overlap) >= 1
+    cleaned = " ".join((text or "").lower().strip().split()).rstrip(".! ")
+    if pending.tool_name == "close_application":
+        name = str(pending.arguments.get("name", "")).lower().strip()
+        return cleaned in {"close application", "close the application", f"close {name}"}
+    return cleaned == pending.description.lower().strip()
 
 
 def evaluate(

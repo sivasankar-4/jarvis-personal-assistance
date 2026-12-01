@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import jarvis_tools
+import jarvis_policy
 import jarvis_windows
 
 
@@ -31,7 +32,9 @@ class ToolContractTests(unittest.TestCase):
         """(b) Dispatch contract: execute_tool dispatches exact argument dict to the callable."""
         original_tools = dict(jarvis_tools._TOOLS)
         try:
-            with patch("jarvis_windows.audit_action"):
+            with patch("jarvis_windows.audit_action"), patch("jarvis_tools._approval_context", return_value={"scope": "contract", "interaction": {
+                "operation": "test", "application": (1, 1, "test.exe"), "window_title": "test", "label": "test"
+            }}), patch("jarvis_uia.verify_before_effect"):
                 for name, (_target_func, allowed_types) in original_tools.items():
                     received_kwargs = {}
 
@@ -51,10 +54,18 @@ class ToolContractTests(unittest.TestCase):
                             dummy_args[arg_name] = 1
                         elif arg_type is list:
                             dummy_args[arg_name] = []
+                        elif arg_type is dict:
+                            dummy_args[arg_name] = {}
                         else:
                             dummy_args[arg_name] = "contract"
 
-                    result = jarvis_tools.execute_tool(name, dummy_args, approved=True)
+                    request_id = None
+                    if jarvis_policy.classify_risk(name, dummy_args) == jarvis_policy.RiskLevel.HIGH or name in jarvis_tools.jarvis_uia.INTERACTION_TOOLS:
+                        jarvis_tools.execute_tool(name, dummy_args)
+                        request_id = jarvis_policy.get_pending_approval().request_id
+                        self.assertTrue(jarvis_policy.confirm_pending_approval("yes", request_id))
+                    with jarvis_policy.authorization_scope(request_id):
+                        result = jarvis_tools.execute_tool(name, dummy_args, approved=True)
                     self.assertTrue(result.ok, f"execute_tool failed for tool '{name}': {result.message}")
                     self.assertEqual(
                         set(received_kwargs.keys()),

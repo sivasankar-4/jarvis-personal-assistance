@@ -4,6 +4,9 @@ jarvis_tasks.py - Structured Task Orchestrator for Jarvis (M2)
 Coordinates multi-step objectives, plans sequential tool steps, validates
 schemas and dependencies, enforces deterministic risk policies, pauses for
 explicit user approvals, and reports verified task outcomes.
+
+Persistence: per-step checkpoints to SQLite via jarvis_context.CheckpointStore.
+On restart, interrupted tasks are resumed with fresh re-observation.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import jarvis_actions
 import jarvis_policy
 import jarvis_tools
 import jarvis_windows
+from jarvis_context import default_checkpoint_store, CheckpointStore
 
 MAX_TASK_STEPS = 10
 MAX_EXECUTION_LOOPS = 15
@@ -199,7 +203,7 @@ def is_multistep_objective(text: str) -> bool:
     return False
 
 
-def _parse_direct_part(part_text: str, default_window: str | None = None) -> tuple[str, dict, str] | None:
+def _parse_direct_part(part_text: str, default_window: str | None = None, context: str | None = None) -> tuple[str, dict, str] | None:
     """Parse a single action segment into (tool_name, arguments, description)."""
     cleaned = " ".join((part_text or "").strip().split())
     cleaned = re.sub(r"^(?:(?:can|could|would|will)\s+you\s+|please\s+)", "", cleaned, flags=re.I).strip().rstrip(".!?")
@@ -224,6 +228,17 @@ def _parse_direct_part(part_text: str, default_window: str | None = None) -> tup
     if yt_match:
         q = yt_match.group(1).strip()
         return "search_youtube", {"query": q}, f"Search YouTube for {q}"
+
+    # Bare search / play inheriting a YouTube context from a previous step
+    if context == "youtube":
+        bare_search = re.match(r"^(?:search(?:\s+for)?)\s+(.+)$", cleaned, re.I)
+        if bare_search:
+            q = bare_search.group(1).strip()
+            return "search_youtube", {"query": q}, f"Search YouTube for {q}"
+        bare_play = re.match(r"^play\s+(.+)$", cleaned, re.I)
+        if bare_play:
+            q = bare_play.group(1).strip()
+            return "play_youtube", {"query": q}, f"Play {q} on YouTube"
 
     # Google / Web search
     web_match = re.match(r"^(?:search(?:\s+for)?|google|look up)\s+(.+)$", cleaned, re.I)
@@ -283,7 +298,6 @@ def create_task_from_objective(objective: str) -> Task:
         (r"\b(?:save\b.*?\b(?:desktop|file|disk|folder)|save\s+as|save\s+it)\b", "saving files or creating files directly on disk is not supported yet"),
         (r"\b(?:send\s+email|send\s+an\s+email|compose\s+email)\b", "sending emails is not supported yet"),
         (r"\b(?:send\s+whatsapp|message\s+on\s+whatsapp)\b", "automated WhatsApp messaging is not supported yet"),
-        (r"\b(?:click\s+(?:on\s+)?button|click\s+icon|move\s+mouse)\b", "mouse and GUI clicking automation is not supported yet"),
         (r"\b(?:dom\s+automation|inspect\s+element|read\s+browser\s+dom)\b", "browser DOM automation is not supported yet"),
     ]
     for pattern, reason in unsupported_patterns:
@@ -311,8 +325,9 @@ def create_task_from_objective(objective: str) -> Task:
 
     steps: list[TaskStep] = []
     last_launched_app: str | None = None
+    context: str | None = None
     for idx, part in enumerate(parts, start=1):
-        parsed = _parse_direct_part(part, default_window=last_launched_app)
+        parsed = _parse_direct_part(part, default_window=last_launched_app, context=context)
         if not parsed:
             task.status = TaskStatus.FAILED
             task.error = f"Could not determine valid tool step for action: '{part}'."
@@ -323,8 +338,30 @@ def create_task_from_objective(objective: str) -> Task:
         if tool_name == "launch_application" and "name" in arguments:
             last_launched_app = arguments["name"]
 
-        step_id = f"step_{idx}"
-        deps = [f"step_{idx - 1}"] if idx > 1 else []
+        if tool_name in ("search_youtube", "play_youtube"):
+            context = "youtube"
+        if tool_name == "launch_application" and "name" in arguments:
+            context = arguments["name"].lower()
+        elif tool_name == "open_website" and "url" in arguments:
+            opened_url = arguments["url"]
+            context = next(
+                (name for name, site_url in jarvis_actions.SITES.items() if site_url == opened_url),
+                None,
+            )
+            if context is None and "youtube.com" in opened_url:
+                context = "youtube"
+
+        if (
+            tool_name in ("search_youtube", "play_youtube")
+            and context == "youtube"
+            and steps
+            and steps[-1].tool_name == "open_website"
+            and steps[-1].arguments.get("url") == jarvis_actions.SITES["youtube"]
+        ):
+            steps.pop()
+
+        step_id = f"step_{len(steps) + 1}"
+        deps = [steps[-1].step_id] if steps else []
         steps.append(TaskStep(
             step_id=step_id,
             description=desc,
@@ -344,6 +381,8 @@ def create_task_from_objective(objective: str) -> Task:
     task.steps = steps
     task.status = TaskStatus.READY
     task.updated_at = time.time()
+    # Persist the newly created task
+    default_checkpoint_store().save_task(task)
     return task
 
 
@@ -354,6 +393,11 @@ def verify_step_result(step: TaskStep, tool_result: jarvis_windows.ToolResult) -
 
     data = tool_result.data or {}
     tool = step.tool_name
+
+    if tool in {"browser_action", "open_website", "search_youtube", "search_web", "play_youtube"}:
+        if data.get("verified") is True:
+            return "VERIFIED", "Managed browser postcondition verified."
+        return "FAILED", "Browser outcome lacks verified evidence."
 
     if tool == "launch_application":
         if "pid" in data:
@@ -368,15 +412,6 @@ def verify_step_result(step: TaskStep, tool_result: jarvis_windows.ToolResult) -
     if tool == "open_path":
         kind = data.get("kind", "path")
         return "VERIFIED", f"Opened {kind} with default handler."
-
-    if tool == "open_website":
-        return "VERIFIED", "URL dispatched to default web browser."
-
-    if tool == "search_youtube":
-        return "VERIFIED", "Search query dispatched to YouTube."
-
-    if tool == "search_web":
-        return "VERIFIED", "Search query dispatched to Google."
 
     if tool == "send_shortcut":
         win = data.get("window", "active window")
@@ -456,13 +491,16 @@ def generate_task_report(task: Task) -> str:
     return "\n".join(lines)
 
 
-def execute_task(task: Task, resume_step_approved: bool = False) -> str:
+def execute_task(task: Task, resume_step_approved: bool = False, cancellation_token: CancellationToken | None = None) -> str:
     """Execute task steps sequentially in dependency order enforcing M1 safety boundaries."""
+    from jarvis_computer import CancellationToken
+    token = cancellation_token or CancellationToken()
     task.status = TaskStatus.RUNNING
     task.updated_at = time.time()
 
     loop_count = 0
     while task.current_step_index < len(task.steps):
+        token.check()  # Check for cancellation before each step
         loop_count += 1
         if loop_count > MAX_EXECUTION_LOOPS:
             task.status = TaskStatus.FAILED
@@ -498,6 +536,7 @@ def execute_task(task: Task, resume_step_approved: bool = False) -> str:
             break
 
         # Check M1 policy for this step
+        token.check()  # Cancellation check
         is_approved = resume_step_approved if resume_step_approved else False
         eval_res = jarvis_policy.evaluate(step.tool_name, step.arguments, approved=is_approved)
 
@@ -506,16 +545,32 @@ def execute_task(task: Task, resume_step_approved: bool = False) -> str:
             task.status = TaskStatus.WAITING_FOR_APPROVAL
             task.updated_at = time.time()
             desc = step.description or f"execute {step.tool_name}"
-            jarvis_policy.set_pending_approval(step.tool_name, step.arguments, description=desc)
-            task.outcome = f"Task paused: '{step.description}' requires your confirmation."
-            return (
-                f"Action '{step.tool_name}' requires your confirmation before execution. "
-                f"Please say 'yes' to proceed with task '{task.objective}' or 'no' to cancel."
-            )
+            with jarvis_policy.execution_scope((task.task_id, id(task), step.step_id)):
+                requested = jarvis_tools.request_tool_approval(step.tool_name, step.arguments, description=desc)
+            if not jarvis_policy.has_pending_approval():
+                step.status = StepStatus.FAILED
+                task.status = TaskStatus.FAILED
+                task.error = requested.message
+                return generate_task_report(task)
+            task.outcome = requested.message
+            return task.outcome
 
         # Execute tool via central validated boundary
+        token.check()  # Cancellation check before tool execution
         step.status = StepStatus.RUNNING
-        tool_result = jarvis_tools.execute_tool(step.tool_name, step.arguments, approved=is_approved)
+        with jarvis_policy.execution_scope((task.task_id, id(task), step.step_id)):
+            tool_result = jarvis_tools.execute_tool(step.tool_name, step.arguments, approved=is_approved)
+        if not tool_result.ok and tool_result.data.get("requires_approval") and jarvis_policy.has_pending_approval():
+            # Browser compatibility tools pause on the adapter's exact request.
+            # Resume that frozen target, not a newly resolved search or tab.
+            if tool_result.data.get("tool") == "browser_action":
+                step.tool_name = "browser_action"
+                step.arguments = tool_result.data["arguments"]
+            step.status = StepStatus.WAITING_FOR_APPROVAL
+            task.status = TaskStatus.WAITING_FOR_APPROVAL
+            task.updated_at = time.time()
+            task.outcome = tool_result.message
+            return task.outcome
         ver_status, evidence = verify_step_result(step, tool_result)
         step.result = {
             "ok": tool_result.ok,
@@ -529,6 +584,13 @@ def execute_task(task: Task, resume_step_approved: bool = False) -> str:
             step.status = StepStatus.COMPLETED
             task.current_step_index += 1
             resume_step_approved = False  # Reset approval for subsequent steps
+            # Save checkpoint after each completed step
+            if task_manager._active_task and task_manager._active_task.task_id == task.task_id:
+                task_manager.save_checkpoint(
+                    step.step_id,
+                    observation={"step": step.step_id, "verified": True},
+                    state_snapshot={"step_index": task.current_step_index},
+                )
         else:
             step.status = StepStatus.FAILED
             # Mark remaining steps as skipped
@@ -556,11 +618,12 @@ def execute_task(task: Task, resume_step_approved: bool = False) -> str:
 
 
 class TaskManager:
-    """In-memory manager tracking active and historical tasks."""
+    """Task manager with persistent checkpoint store."""
 
-    def __init__(self):
+    def __init__(self, checkpoint_store: CheckpointStore | None = None):
         self._active_task: Task | None = None
         self._task_history: list[Task] = []
+        self._checkpoint_store = checkpoint_store or default_checkpoint_store()
 
     def get_active_task(self) -> Task | None:
         return self._active_task
@@ -569,6 +632,7 @@ class TaskManager:
         if self._active_task is not None and not self._active_task.is_terminal():
             return False
         self._active_task = task
+        self._checkpoint_store.save_task(task)
         return True
 
     def cancel_active_task(self) -> Task | None:
@@ -582,6 +646,7 @@ class TaskManager:
             jarvis_policy.clear_pending_approval()
             cancelled = self._active_task
             self._task_history.append(self._active_task)
+            self._checkpoint_store.delete_task(cancelled.task_id)
             self._active_task = None
             return cancelled
         return None
@@ -592,13 +657,45 @@ class TaskManager:
         res = execute_task(self._active_task, resume_step_approved=True)
         if self._active_task.is_terminal():
             self._task_history.append(self._active_task)
+            self._checkpoint_store.delete_task(self._active_task.task_id)
             self._active_task = None
+        else:
+            self._checkpoint_store.save_task(self._active_task)
         return res
 
     def clear_active_task(self) -> None:
         if self._active_task is not None:
             self._task_history.append(self._active_task)
             self._active_task = None
+
+    def save_checkpoint(
+        self,
+        step_id: str,
+        observation: dict | None = None,
+        state_snapshot: dict | None = None,
+    ) -> None:
+        """Save a per-step checkpoint for the active task."""
+        if self._active_task:
+            self._checkpoint_store.save_checkpoint(
+                self._active_task.task_id, step_id, observation, state_snapshot
+            )
+
+    def load_task(self, task_id: str) -> Task | None:
+        """Load a task from the checkpoint store."""
+        return self._checkpoint_store.load_task(task_id)
+
+    def list_tasks(self) -> list[Task]:
+        """List all persisted tasks."""
+        return self._checkpoint_store.list_tasks()
+
+    def resume_interrupted_tasks(self) -> list[Task]:
+        """Resume interrupted tasks from checkpoints on startup.
+
+        Loads tasks with status WAITING_FOR_APPROVAL, RUNNING, or WAITING_FOR_INPUT
+        and sets them up for resumption. Returns list of tasks that were resumed.
+        """
+        from jarvis_context import resume_interrupted_tasks
+        return resume_interrupted_tasks(self._checkpoint_store, {})
 
 
 task_manager = TaskManager()

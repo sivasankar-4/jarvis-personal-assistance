@@ -8,6 +8,7 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+import weakref
 from unittest.mock import MagicMock, patch
 
 import jarvis_brain
@@ -175,9 +176,9 @@ class VoiceReliabilityAndConciseResponseTests(unittest.TestCase):
         self.assertEqual(reply_calc, "Opened Calculator; window observed.")
 
         # Website launch concise response
-        with patch("ctypes.windll.shell32.ShellExecuteW", return_value=42):
+        with patch("jarvis_browser.request_navigation", return_value=jarvis_windows.ToolResult(False, "Approval required.")):
             reply_yt = jarvis_brain.think("open youtube")
-        self.assertEqual(reply_yt, "Opened YouTube.")
+        self.assertEqual(reply_yt, "Approval required.")
 
     # 7. Concise application-close responses
     def test_concise_application_close_responses(self):
@@ -261,6 +262,37 @@ class VoiceReliabilityAndConciseResponseTests(unittest.TestCase):
         # With 0.0 post-speak settle delay, execution must be immediate (< 0.25s)
         self.assertLess(elapsed, 0.25)
         self.assertFalse(jarvis_voice._tts_lock)
+
+    def test_playback_releases_engine_without_a_heap_collection(self):
+        events = []
+        callbacks = {}
+        refs = []
+
+        class Engine:
+            def __init__(self):
+                refs.append(weakref.ref(self))
+
+            def connect(self, topic, callback):
+                callbacks[topic] = callback
+
+            def getProperty(self, name):
+                return 1
+
+            def say(self, text):
+                events.append("queued")
+
+            def runAndWait(self):
+                events.append("played")
+
+            def stop(self):
+                events.append("released")
+
+        with patch("pyttsx3.init", new=Engine), patch("gc.collect") as collect:
+            jarvis_voice._run_tts_background("Test cleanup")
+            collect.assert_not_called()
+        self.assertEqual(events, ["queued", "played", "released"])
+        self.assertEqual(set(callbacks), {"started-word", "started-utterance"})
+        self.assertIsNone(refs[0]())
 
     # 12. Quiet by default console output and debug preservation
     def test_quiet_by_default_console_output_and_debug_preservation(self):
