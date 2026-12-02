@@ -12,6 +12,7 @@ import weakref
 from unittest.mock import MagicMock, patch
 
 import jarvis_brain
+from jarvis_llm import Message
 import jarvis_policy
 import jarvis_tools
 import jarvis_voice
@@ -202,14 +203,14 @@ class VoiceReliabilityAndConciseResponseTests(unittest.TestCase):
     # 8. Informational answers remain conversational
     def test_informational_answers_remain_conversational(self):
         """Informational queries retain full conversational answers from AI brain."""
-        class _FakeCompletions:
-            def create(self, **kwargs):
-                content = "Quantum computing uses quantum bits or qubits to perform calculations."
-                msg = type("Msg", (), {"content": content, "tool_calls": None})()
-                choice = type("Choice", (), {"message": msg})()
-                return type("Resp", (), {"choices": [choice]})()
+        class _FakeClient:
+            def chat(self, messages, tools=None, tool_choice="auto", max_tokens=350, temperature=0.6):
+                return Message(
+                    content="Quantum computing uses quantum bits or qubits to perform calculations.",
+                    tool_calls=None,
+                )
 
-        jarvis_brain._client = type("Client", (), {"chat": type("Chat", (), {"completions": _FakeCompletions()})()})()
+        jarvis_brain._client = _FakeClient()
         with patch("jarvis_brain._get_api_key", return_value="test-key"), \
              patch("jarvis_brain._relevant_memory_context", return_value=""):
             reply = jarvis_brain.think("Explain quantum computing in one sentence.")

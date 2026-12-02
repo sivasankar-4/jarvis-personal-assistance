@@ -726,20 +726,12 @@ def computer_use(goal: str, max_steps: int = 10) -> jarvis_windows.ToolResult:
 
     try:
         from jarvis_computer import run_computer_use, CancellationToken
-        from jarvis_browser import get_adapter as get_browser_adapter
         import jarvis_windows
 
-        # Build adapters dict
+        # No browser adapter: the CDP browser is driven through the
+        # browser_* tools, not through computer_use. computer_use runs
+        # with native adapters only.
         adapters = {}
-
-        # Browser adapter
-        try:
-            browser_adapter = get_browser_adapter()
-            adapters["managed_chromium"] = browser_adapter
-            adapters["chrome"] = browser_adapter
-            adapters["edge"] = browser_adapter
-        except Exception:
-            pass
 
         # Create cancellation token that can be shared
         token = CancellationToken()
