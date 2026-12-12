@@ -32,9 +32,18 @@ class ToolContractTests(unittest.TestCase):
         """(b) Dispatch contract: execute_tool dispatches exact argument dict to the callable."""
         original_tools = dict(jarvis_tools._TOOLS)
         try:
-            with patch("jarvis_windows.audit_action"), patch("jarvis_tools._approval_context", return_value={"scope": "contract", "interaction": {
-                "operation": "test", "application": (1, 1, "test.exe"), "window_title": "test", "label": "test"
-            }}), patch("jarvis_uia.verify_before_effect"):
+            def fake_context(name, payload):
+                # Option D: approval is a property of the resolved operation,
+                # not the tool name. Interaction tools get a resolvable
+                # ordinary target double ("search") and dispatch without a
+                # prompt; HIGH tools keep the approval flow below.
+                operation = "search" if name in jarvis_tools.jarvis_uia.INTERACTION_TOOLS else "send_message"
+                return {"scope": "contract", "interaction": {
+                    "operation": operation, "application": (1, 1, "test.exe"),
+                    "window_title": "test", "label": "Search",
+                }}
+
+            with patch("jarvis_windows.audit_action"), patch("jarvis_tools._approval_context", side_effect=fake_context), patch("jarvis_uia.verify_before_effect"):
                 for name, (_target_func, allowed_types) in original_tools.items():
                     received_kwargs = {}
 
@@ -60,7 +69,7 @@ class ToolContractTests(unittest.TestCase):
                             dummy_args[arg_name] = "contract"
 
                     request_id = None
-                    if jarvis_policy.classify_risk(name, dummy_args) == jarvis_policy.RiskLevel.HIGH or name in jarvis_tools.jarvis_uia.INTERACTION_TOOLS:
+                    if jarvis_policy.classify_risk(name, dummy_args) == jarvis_policy.RiskLevel.HIGH:
                         jarvis_tools.execute_tool(name, dummy_args)
                         request_id = jarvis_policy.get_pending_approval().request_id
                         self.assertTrue(jarvis_policy.confirm_pending_approval("yes", request_id))

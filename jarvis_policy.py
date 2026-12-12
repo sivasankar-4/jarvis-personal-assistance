@@ -144,6 +144,29 @@ def interaction_operation(label):
     return operations.get(label)
 
 
+# Option D split (refined C): the resolved operation decides the lane, never
+# the tool name. Consequential operations keep the full approval gate;
+# ordinary operations execute with target revalidation and no spoken prompt.
+# Any operation in neither set fails closed.
+CONSEQUENTIAL_OPERATIONS = {
+    "send_message", "purchase", "submit_form", "upload", "share", "delete",
+    "publish", "install", "grant_permission", "save",
+}
+ORDINARY_OPERATIONS = {
+    "dismiss", "navigate", "search", "play", "pause", "edit_text",
+    "select_text", "copy_text", "switch_window", "activate_control",
+}
+
+
+def interaction_lane(operation):
+    """'consequential', 'ordinary', or None (unknown: fail closed)."""
+    if operation in CONSEQUENTIAL_OPERATIONS:
+        return "consequential"
+    if operation in ORDINARY_OPERATIONS:
+        return "ordinary"
+    return None
+
+
 @contextmanager
 def authorization_scope(request_id):
     """Bind one trusted confirmation dispatch to its original request identity."""

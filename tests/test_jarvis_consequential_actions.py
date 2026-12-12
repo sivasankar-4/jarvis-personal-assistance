@@ -259,8 +259,12 @@ def test_typing_revalidated_before_native_insert(native, monkeypatch):
         native.body.iface_value.CurrentValue = "Changed after boundary"
         return ""
     monkeypatch.setattr(windows, "_get_control_text", before)
-    pending, _ = request(native, "type_text", {"text": "hello", "expected_window": "Native composer"})
-    assert not approve_dispatch(pending).ok
+    # Option D: typing is ordinary (no approval prompt), but the target's
+    # value is bound into revalidation — a field changed after the boundary
+    # blocks before the native insert, with no approval created.
+    result = tools.execute_tool("type_text", {"text": "hello", "expected_window": "Native composer"})
+    assert not result.ok
+    assert not policy.has_pending_approval()
     user32.SendMessageW.assert_not_called()
 
 

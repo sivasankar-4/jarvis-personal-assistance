@@ -332,6 +332,13 @@ def _native_snapshot(name, payload):
         operation = operations.get(key)
         if operation is None:
             raise UnverifiableInteraction("Shortcut effect/arguments cannot be established")
+    elif name in {"click_at", "click_and_verify"} and selected["type"] != "Button":
+        # Option D ordinary lane: a non-Button hit target (window, tab, list
+        # item, edit field) is ordinary by nature — activating or focusing it
+        # cannot send, buy, submit or delete. The consequential step is the
+        # later Send/Buy click, which keeps the full gate. Enter keeps the
+        # Button requirement below: it can activate a default button.
+        operation = "activate_control"
     else:
         if selected["type"] != "Button":
             raise UnverifiableInteraction("Activation requires an identifiable native button")
@@ -377,11 +384,19 @@ def _native_snapshot(name, payload):
     # Do not retain form values, recipient/message text or document contents in
     # pending approvals/audits. The digest binds all observed argument-bearing state.
     digest = hashlib.sha256(json.dumps(records, sort_keys=True).encode("utf-8")).hexdigest()
+    # The target's own value-bearing state, hashed (never retained raw), so
+    # the ordinary lane can block when the field being typed into changed
+    # without binding unrelated window state.
+    target_state = {k: selected[k] for k in ("value", "toggle", "selected", "read_only")
+                    if k in selected}
+    target_state_digest = hashlib.sha256(
+        json.dumps(target_state, sort_keys=True).encode("utf-8")).hexdigest()
     return {
         "application": app, "window": (root_record["handle"], root_record["runtime"]),
         "document": {"kind": "native_window", "identity": root_record["runtime"]},
         "element": {k: selected[k] for k in ("runtime", "handle", "pid", "automation_id", "type", "rect")},
         "operation": operation, "state_digest": digest,
+        "target_state_digest": target_state_digest,
         "label": selected["name"], "window_title": root_record["name"],
     }
 
@@ -393,12 +408,17 @@ def prepare_interaction(name, payload):
         raise UnverifiableInteraction("Cannot verify the application, document, control or operation") from exc
 
 
+_effect_lane = ContextVar("jarvis_uia_effect_lane", default="consequential")
+
+
 @contextmanager
-def effect_scope(name, payload, binding):
+def effect_scope(name, payload, binding, lane="consequential"):
     token = _effect_binding.set((name, deepcopy(payload), deepcopy(binding)))
+    lane_token = _effect_lane.set(lane)
     try:
         yield
     finally:
+        _effect_lane.reset(lane_token)
         _effect_binding.reset(token)
 
 
@@ -415,7 +435,20 @@ def verify_before_effect(*, edit_handle=None):
     if pending is None:
         return
     name, payload, binding = pending
-    if prepare_interaction(name, payload) != binding:
+    fresh = prepare_interaction(name, payload)
+    if _effect_lane.get() == "ordinary":
+        # Option D ordinary lane: lightweight revalidation only. The target
+        # must still resolve to the same element (runtime, handle, pid,
+        # automation id, type, rect), window, application, operation and
+        # label; prepare_interaction itself refuses a disabled, hidden or
+        # unverifiable target. Unrelated window state may change freely —
+        # no approval exists to rescue a changed target, so any mismatch
+        # blocks. The consequential lane keeps full binding equality.
+        if any(fresh.get(key) != binding.get(key) for key in
+               ("element", "window", "application", "operation", "label",
+                "target_state_digest")):
+            raise UnverifiableInteraction("Target changed before the input effect")
+    elif fresh != binding:
         raise UnverifiableInteraction("Target changed before the input effect")
     if edit_handle is not None and edit_handle != binding["element"]["handle"]:
         raise UnverifiableInteraction("Native edit target changed")
@@ -445,6 +478,12 @@ def invoke_bound_button():
     if name not in {"click_at", "click_and_verify"} and not (
         name == "send_shortcut" and payload["shortcut"].lower().replace(" ", "") == "enter"
     ):
+        return False
+    if binding["element"]["type"] != "Button":
+        # Option D ordinary lane: a non-Button hit target has no exact
+        # invocation; revalidate, then let the caller send the coordinate
+        # click (post-effect verification still applies there).
+        verify_before_effect()
         return False
     try:
         left, top, right, bottom = binding["element"]["rect"]

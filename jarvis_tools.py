@@ -908,13 +908,35 @@ def execute_tool(name: str, arguments: str | dict, approved: bool = False) -> ja
         jarvis_policy.clear_pending_approval()
         return _authorization_failure(name, str(exc))
     evaluation = jarvis_policy.evaluate(name, payload)
+    context = None
+    pending_at_dispatch = None
     if name in jarvis_uia.INTERACTION_TOOLS:
-        # Static mechanical risk is insufficient: the adapter must establish the
-        # semantic effect. Every supported generic UI effect requires consent.
-        evaluation = jarvis_policy.PolicyEvaluation(
-            False, jarvis_policy.RiskLevel.HIGH, "Semantic interaction requires exact consent.",
-            requires_approval=True, action=name, arguments=payload,
-        )
+        # Static mechanical risk is insufficient: the adapter must establish
+        # the semantic effect. Option D: the resolved operation decides the
+        # lane. Consequential operations (and HIGH tools such as destructive
+        # shortcuts) keep the full approval gate; ordinary operations execute
+        # with target revalidation and no spoken prompt; an operation in
+        # neither set fails closed.
+        try:
+            context = _approval_context(name, payload)
+        except Exception:
+            jarvis_policy.clear_pending_approval()
+            return _authorization_failure(name, "Cannot verify the interaction target; action blocked.")
+        lane = jarvis_policy.interaction_lane(context["interaction"]["operation"])
+        if evaluation.risk_level == jarvis_policy.RiskLevel.HIGH or lane == "consequential":
+            evaluation = jarvis_policy.PolicyEvaluation(
+                False, jarvis_policy.RiskLevel.HIGH, "Semantic interaction requires exact consent.",
+                requires_approval=True, action=name, arguments=payload,
+            )
+        elif lane == "ordinary":
+            evaluation = jarvis_policy.PolicyEvaluation(
+                True, jarvis_policy.RiskLevel.MODERATE,
+                "Ordinary interaction allowed with target revalidation.",
+                requires_approval=False, action=name, arguments=payload,
+            )
+        else:
+            jarvis_policy.clear_pending_approval()
+            return _authorization_failure(name, "Interaction operation is unknown; action blocked.")
     target_func = _TOOLS[name][0]
     function = getattr(jarvis_windows, target_func) if isinstance(target_func, str) else target_func
     protected = evaluation.requires_approval
@@ -939,8 +961,12 @@ def execute_tool(name: str, arguments: str | dict, approved: bool = False) -> ja
         def deadline_check():
             if pending_at_dispatch is None or time.monotonic() >= pending_at_dispatch.expires_at:
                 raise jarvis_uia.UnverifiableInteraction("Approval expired before effect")
+        # Ordinary lane: no approval exists, so no deadline applies; the
+        # binding revalidation in verify_before_effect is the safeguard.
+        validator = deadline_check if protected else (lambda: None)
+        lane = "consequential" if protected else "ordinary"
         try:
-            with jarvis_uia.effect_scope(name, payload, context["interaction"]), jarvis_uia.verification_scope(deadline_check):
+            with jarvis_uia.effect_scope(name, payload, context["interaction"], lane=lane), jarvis_uia.verification_scope(validator):
                 jarvis_uia.verify_before_effect()
                 result = function(**payload)
         except jarvis_uia.UnverifiableInteraction:
